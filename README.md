@@ -588,3 +588,9 @@ We gratefully acknowledge the organizations and professionals who endorse and va
 ## License
 
 This project is licensed under the **GNU General Public License v3.0 (GPL-3.0)** — see the [LICENSE](LICENSE) file for details.
+
+## Endorsements & Adopters
+
+If you have tested or deployed this suite in your environment, feel free to endorse the project or share your setup by opening a **Pull Request** to add your entry below, or by commenting in the [project Discussions](https://github.com/qeidamn-ux/openstack-kolla-ceph-deploy/discussions/1).
+
+* **Name / GitHub Handle** — *Role / Organization* — "Brief note on the environment or deployment outcome."

@@ -15,6 +15,7 @@ This package contains everything required to deploy the cloud. Functional tests 
 - [Octavia — Load Balancer (optional, OVN provider)](#octavia--load-balancer-optional-ovn-provider)
 - [Cluster Shutdown and Startup (MariaDB Galera)](#cluster-shutdown-and-startup-mariadb-galera)
 - [Reset and Redeploy (`05_reset.sh`)](#reset-and-redeploy-05_resetsh--destructive)
+- [OVN Chassis Hostname (PortBindingFailed)](#ovn-chassis-hostname-portbindingfailed)
 - [VIP Failover and Short DB Outages](#vip-failover-and-short-db-outages)
 - [`globals.yml` Regeneration](#globalsyml-regeneration)
 - [Skyline — Dashboard](#skyline--dashboard)
@@ -541,6 +542,23 @@ sudo LAB_MODE=1 bash 05_reset.sh --level all --yes              # --yes allowed 
 **Validation status:** safeguards, dry-runs, execution order and levels were tested via simulated SSH (`test_render.sh`, test package). On real hardware, reset steps were verified individually (`mariadb-recovery`, etc.), but a full `05` run on a KVM lab should be verified before bare-metal deployment.
 
 ---
+
+## OVN Chassis Hostname (PortBindingFailed)
+
+Neutron binds a port only if an OVN chassis has the same hostname as the Nova host (`node01`). Kolla's `openvswitch` role writes `external_ids:hostname` from `ansible_facts.fqdn`, and with the `/etc/hosts` written by step 00 (`<ip> node01 node01.<domain>`) the fqdn is `node01.<domain>`: every deploy or reconfigure that runs the `openvswitch` role put the FQDN back, the OVN agents showed up as `node0X.<domain>` and every new VM failed with `PortBindingFailed`. The old fix (`ensure_ovn_chassis_shortname` at the end of a full step 02) only repaired it until the next Kolla run.
+
+Step 02 now generates `openvswitch_hostname: "{{ ansible_facts.hostname }}"` in `globals.yml`, so every `kolla-ansible` run keeps the short name. Steps 04 and 06 add the key if it is missing (globals from an older step 02). `07_ripartenza_cluster.sh` checks each node and, outside `--verifica`, re-aligns the chassis and restarts `ovn_controller`.
+
+Immediate realignment on a running cloud (from node01):
+
+```bash
+for n in node01 node02 node03; do
+  ssh -i /root/.ssh/id_ed25519_os_3node $n 'docker exec openvswitch_vswitchd ovs-vsctl set open . external_ids:hostname=$(hostname -s) && docker restart ovn_controller'
+done
+openstack network agent list -c "Agent Type" -c Host -c Alive     # Host must be node01/node02/node03
+```
+
+VMs already in `ERROR` because of the failed binding must be recreated.
 
 ## VIP Failover and Short DB Outages
 

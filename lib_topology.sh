@@ -210,6 +210,22 @@ topo_in_persistent_session() {
 }
 ## DAVE
 
+## DAVE
+# ============================================================================
+# NOME DEL CHASSIS OVN = nome CORTO del nodo (come l'host di Nova)
+#   Kolla (ruolo openvswitch) scrive external_ids:hostname da ansible_facts.fqdn. Con
+#   /etc/hosts del 00 ("IP node01 node01.<dominio>") il fqdn e' node01.<dominio>: ogni
+#   deploy/reconfigure che tocca openvswitch rimette il FQDN, gli agent OVN si registrano
+#   come node01.<dominio> mentre Nova usa node01 -> PortBindingFailed su tutte le VM.
+#   La chiave nel globals vale per OGNI kolla-ansible (02, 04, 06, reconfigure a mano).
+#   topo_ensure_ovs_hostname: la aggiunge al globals se manca (richiede ssh_dep).
+# ============================================================================
+OVS_HOSTNAME_LINE='openvswitch_hostname: "{{ ansible_facts.hostname }}"'
+topo_ensure_ovs_hostname() {
+  ssh_dep "grep -qxF '${OVS_HOSTNAME_LINE}' /etc/kolla/globals.yml || { sed -i '/^openvswitch_hostname:/d' /etc/kolla/globals.yml; printf '%s\n' '${OVS_HOSTNAME_LINE}' >> /etc/kolla/globals.yml; }; grep -qxF '${OVS_HOSTNAME_LINE}' /etc/kolla/globals.yml" </dev/null
+}
+## DAVE
+
 # ============================================================================
 # VALIDAZIONE — chiamala all'inizio di ogni script (topo_validate)
 # ============================================================================

@@ -24,6 +24,8 @@
 #     5. riavvia a rotazione (un nodo alla volta) le API con connessioni al DB:
 #        solo se c'e' stato un recupero, o con --riavvia-api
 #     6. RabbitMQ: controlla che il cluster abbia tutti i nodi (solo verifica)
+#     6a. OVN: il chassis di ogni nodo deve avere il nome CORTO (= host di Nova); se un
+#        deploy ha rimesso il FQDN lo riallinea e riavvia ovn_controller (PortBindingFailed)
 #     6b. Cinder: un servizio abilitato ma "down" (battito fermo dopo un'interruzione
 #        del DB, container healthy) viene riavviato sul suo nodo
 #     6c. Masakari: un host lasciato in on_maintenance da una notifica fallita viene
@@ -80,7 +82,7 @@ for arg in "$@"; do
     --verifica|--verify) VERIFY_ONLY=1 ;;
     --riavvia-api)       FORCE_API=1 ;;
     --yes)               ASSUME_YES=1 ;;
-    --help|-h)           sed -n '2,46p' "$0"; exit 0 ;;
+    --help|-h)           sed -n '2,48p' "$0"; exit 0 ;;
     *) log_error "Opzione sconosciuta: $arg"; exit 1 ;;
   esac
 done
@@ -269,6 +271,42 @@ check_rabbitmq() {
   fi
 }
 
+# ------------------------- 6a. chassis OVN -----------------------------------
+fix_ovn_chassis() {
+  log_step "Chassis OVN: nome corto (= host di Nova)"
+  local n ip cur short fixed=0 bad=0
+  ssh_dep "grep -qxF '${OVS_HOSTNAME_LINE}' /etc/kolla/globals.yml" </dev/null 2>/dev/null \
+    || log_warn "globals.yml senza ${OVS_HOSTNAME_LINE}: il prossimo deploy/reconfigure rimettera' il FQDN (rilancia 02 --config-only)"
+  for n in "${ALL_NODES[@]}"; do
+    ip="$(mgmt_ip "$n")"
+    short="$(ssh_node "$ip" "hostname -s" </dev/null 2>/dev/null)"
+    cur="$(ssh_node "$ip" "docker exec openvswitch_vswitchd ovs-vsctl get open . external_ids:hostname" </dev/null 2>/dev/null | tr -d '"')"
+    if [ -z "$cur" ] || [ -z "$short" ]; then
+      log_fail "${n}: impossibile leggere hostname/external_ids (openvswitch_vswitchd attivo?)"; FAILS=$((FAILS+1)); continue
+    fi
+    if [ "$cur" = "$short" ]; then log_ok "${n}: chassis '${cur}'"; continue; fi
+    if [ "$VERIFY_ONLY" = 1 ]; then
+      log_fail "${n}: chassis '${cur}' invece di '${short}' (PortBindingFailed): senza --verifica lo riallineerei"
+      bad=$((bad+1)); FAILS=$((FAILS+1)); continue
+    fi
+    if ssh_node "$ip" "docker exec openvswitch_vswitchd ovs-vsctl set open . external_ids:hostname=${short} && docker restart ovn_controller >/dev/null" </dev/null >/dev/null 2>&1; then
+      log_info "${n}: chassis '${cur}' -> '${short}', ovn_controller riavviato"; fixed=$((fixed+1))
+    else
+      log_fail "${n}: riallineamento del chassis non riuscito"; FAILS=$((FAILS+1)); bad=$((bad+1))
+    fi
+  done
+  [ "$fixed" -gt 0 ] || return 0
+  sleep 15
+  local fq
+  fq="$(osc "openstack network agent list -f value -c Host" 2>/dev/null | grep -c '[.]')"
+  if [ "${fq:-0}" -eq 0 ]; then
+    log_ok "agent OVN tutti col nome corto"
+    log_info "VM rimaste in ERROR per PortBindingFailed: vanno ricreate"
+  else
+    log_fail "${fq} agent risultano ancora con FQDN (openstack network agent list)"; FAILS=$((FAILS+1))
+  fi
+}
+
 # ------------------------- 6b. Cinder ----------------------------------------
 # Seconda difesa (la prima e' il timeout DB in cinder.conf, scritto dal 02): un servizio
 # Cinder abilitato ma "down" con il container in esecuzione ha il battito bloccato.
@@ -393,6 +431,7 @@ main() {
   recover_galera
   restart_apis
   check_rabbitmq
+  fix_ovn_chassis
   fix_cinder
   fix_masakari
   final_check

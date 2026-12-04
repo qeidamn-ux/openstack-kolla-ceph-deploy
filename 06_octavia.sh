@@ -313,6 +313,10 @@ main() {
   precheck
   check_passwords || exit 1
   set_globals
+  ## DAVE - chassis OVN col nome corto anche se il globals viene da un 02 precedente
+  topo_ensure_ovs_hostname || { log_error "impossibile scrivere openvswitch_hostname nel globals.yml"; exit 1; }
+  log_ok "globals: ${OVS_HOSTNAME_LINE}"
+  ## DAVE
   generate_override
   if [ "$MODE" = config ]; then
     log_warn "--config-only: scritti globals e override, nessun deploy."

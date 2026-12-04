@@ -424,6 +424,12 @@ enable_ironic: "no"
 ###############################################################################
 
 neutron_plugin_agent: "ovn"
+## DAVE
+# Chassis OVN col nome CORTO (= host di Nova). Il default Kolla e' ansible_facts.fqdn, che con
+# /etc/hosts del 00 vale node0X.${DOMAIN}: ogni deploy/reconfigure del ruolo openvswitch lo
+# rimetteva e Neutron non trovava piu' il chassis dell'host Nova (PortBindingFailed).
+openvswitch_hostname: "{{ ansible_facts.hostname }}"
+## DAVE
 
 # Provider network FLAT su physnet1: il tag VLAN ${VLAN_EXT} lo toglie gia' la
 # sub-interfaccia Linux ${IFACE_EXTERNAL}, quindi a Neutron arriva traffico untagged.

@@ -511,3 +511,25 @@ Galera che non riparte dopo lo spegnimento dei tre nodi. Preparano l'aggiunta di
   idempotenza al secondo giro), coercizione di `read_timeout` a intero in SQLAlchemy 2.0 + PyMySQL. Da provare
   sul lab: HA-06 e CEPH-12 ripetuti dopo `02 --config-only`, `deploy --tags haproxy`, `reconfigure --tags cinder`
   e il rilancio del `04`.
+
+## v1.7 — aggiornamento 2026-12-04 sera (chassis OVN con FQDN)
+
+### Corretto
+- **Agent OVN registrati come `node0X.openstack.local`, PortBindingFailed su tutti i compute.** Il ruolo
+  `openvswitch` di Kolla scrive `external_ids:hostname` da `ansible_facts.fqdn` (`openvswitch_hostname`), e con
+  l'`/etc/hosts` del `00` (`IP node01 node01.<dominio>`) il fqdn e' quello col dominio. La correzione precedente
+  (`ensure_ovn_chassis_shortname`) gira solo alla fine di un `02` completo: il primo deploy/reconfigure che
+  toccava `openvswitch` rimetteva il FQDN. Ora:
+  - il `02` genera `openvswitch_hostname: "{{ ansible_facts.hostname }}"` nel `globals.yml`, quindi ogni
+    `kolla-ansible` mantiene il nome corto;
+  - `04` e `06` aggiungono la chiave se il globals viene da un `02` precedente (`topo_ensure_ovs_hostname` in
+    `lib_topology.sh`);
+  - il `07` controlla il chassis di ogni nodo e, fuori da `--verifica`, lo riallinea e riavvia `ovn_controller`;
+    segnala se la chiave manca dal globals.
+- `ensure_ovn_chassis_shortname` resta nel `02` come rete di sicurezza.
+
+### Non provato
+- Verificato offline: `test_render.sh` (189 PASS, 0 FAIL, globals YAML valido), `07` con ssh simulato
+  (`--verifica` e correzione), `topo_ensure_ovs_hostname` su un file di prova (sostituisce un valore diverso,
+  idempotente). Da provare sul lab: `02 --config-only` seguito da `kolla-ansible reconfigure --tags openvswitch`,
+  poi `openstack network agent list` deve mostrare i nomi corti.

@@ -617,6 +617,10 @@ main() {
   esac
   precheck
   set_globals_flag
+  ## DAVE - chassis OVN col nome corto anche se il globals viene da un 02 precedente
+  topo_ensure_ovs_hostname || { log_error "impossibile scrivere openvswitch_hostname nel globals.yml"; exit 1; }
+  log_ok "globals: ${OVS_HOSTNAME_LINE}"
+  ## DAVE
   patch_inventory
   generate_overrides
   if [ "$MODE" = config ]; then

@@ -15,6 +15,8 @@ This package contains everything required to deploy the cloud. Functional tests 
 - [Octavia — Load Balancer (optional, OVN provider)](#octavia--load-balancer-optional-ovn-provider)
 - [Cluster Shutdown and Startup (MariaDB Galera)](#cluster-shutdown-and-startup-mariadb-galera)
 - [Reset and Redeploy (`05_reset.sh`)](#reset-and-redeploy-05_resetsh--destructive)
+- [VIP Failover and Short DB Outages](#vip-failover-and-short-db-outages)
+- [`globals.yml` Regeneration](#globalsyml-regeneration)
 - [Skyline — Dashboard](#skyline--dashboard)
 - [Ceph OSD Encryption (dm-crypt / LUKS)](#ceph-osd-encryption-dm-crypt--luks)
 - [Ceph OSD Memory](#ceph-osd-memory)
@@ -378,6 +380,19 @@ Containers (`hacluster_*`, `masakari_*`), Corosync quorum, online nodes in Pacem
 - Node failure testing is manual (`--watch`): abruptly power off a node **other than the deployment node**.
 - In 3-node hyperconverged clusters, quorum members for Galera, RabbitMQ, Ceph and Corosync are temporarily degraded: power the node back on and wait for `HEALTH_OK` before repeating.
 
+### Host monitor sampling
+
+The host monitor checks Pacemaker every `MASAKARI_HM_INTERVAL` seconds (default 30) and notifies a host failure only after `MASAKARI_HM_SAMPLES` consecutive offline samples (default 3), so roughly 60-90 s of absence. Kolla's defaults (60 s, 1 sample) notify on the first offline sample: a Docker restart on a node, or a deploy that restarts `hacluster_corosync`, takes that node out of Corosync for 30-60 s and, without fencing, looks exactly like a host failure. Masakari then disables `nova-compute`, sets `on_maintenance=True` and tries to evacuate; Nova refuses (the compute service is still up), the notification ends `failed` and the host stays in maintenance. Evacuation cannot start before Nova sees `nova-compute` down anyway (`service_down_time`, 60 s), so the longer window costs nothing.
+
+Before planned maintenance on a node (Docker restart, `kolla-ansible` runs that touch `hacluster`), put it in maintenance yourself and take it out afterwards:
+
+```bash
+openstack segment host update --on_maintenance True  <segment> <host_uuid>
+openstack segment host update --on_maintenance False <segment> <host_uuid>
+```
+
+`07_ripartenza_cluster.sh` takes a host out of maintenance (and re-enables `nova-compute`) only when its `nova-compute` is up, i.e. the node is alive.
+
 ### Deployment policy options
 
 - `MASAKARI_PROTECT_ALL` — default `yes` (all VMs); set to `no` to target only VMs tagged with metadata `HA_Enabled=True`.
@@ -438,7 +453,10 @@ sudo LAB_MODE=1 bash 07_ripartenza_cluster.sh --riavvia-api  # Restart the APIs 
 3. Ceph: removes `noout` only if every OSD is up and in.
 4. Galera: if the control nodes are not all `Synced` with the right `wsrep_cluster_size`, waits `ATTESA_GALERA` (default 180 s), prints `grastate.dat` for each node and runs `kolla-ansible mariadb-recovery`, then waits for `Synced` (`ATTESA_SYNC`, default 900 s). On bare metal it asks for confirmation (`--yes` skips it).
 5. After a recovery (or with `--riavvia-api`) restarts the API containers that hold DB connections, one node at a time.
-6. Checks RabbitMQ membership, compute services, network agents, unhealthy or restarting containers and Ceph health. Exit code 0 only when everything is fine.
+6. Checks RabbitMQ membership. Restarts Cinder services that are enabled but `down` (heartbeat stuck after a DB interruption while the container stays healthy). Takes Masakari hosts out of `on_maintenance` when their `nova-compute` is up.
+7. Checks compute services, network agents, unhealthy or restarting containers and Ceph health. Exit code 0 only when everything is fine.
+
+It can also be run after a VIP failover or any short DB outage: when Galera is healthy it skips the recovery and only fixes Cinder and Masakari.
 
 The manual procedure stays below for reference.
 
@@ -524,6 +542,28 @@ sudo LAB_MODE=1 bash 05_reset.sh --level all --yes              # --yes allowed 
 
 ---
 
+## VIP Failover and Short DB Outages
+
+Kolla points every service at the VIP for MariaDB (ProxySQL listens on `VIP:3306` on all control nodes). Two settings written by step 02 keep a VIP move or a short DB interruption from leaving services stuck:
+
+- `haproxy_host_ipv4_tcp_retries2: "6"` in `globals.yml` (`TCP_RETRIES2`): Kolla's documented fix for TCP connections that refuse to die after a VIP switch ([bug 1917068](https://bugs.launchpad.net/kolla-ansible/+bug/1917068)). Without it a connection whose peer vanished waits up to ~15 minutes before failing; with 6 it fails in ~25 s. Applied as a sysctl by the loadbalancer play (`--tags haproxy`).
+- `/etc/kolla/config/cinder.conf` with `[database] connection_parameters = read_timeout=30&write_timeout=30` (`CINDER_DB_TIMEOUT`). `cinder-volume`, `cinder-backup` and `cinder-scheduler` write their heartbeat straight to the DB from a single green thread; PyMySQL has no read timeout by default, so one query stuck on a dead connection stops the heartbeat forever and the service shows `down` while its container is healthy. Nova is not affected the same way because `nova-compute` reports through the conductor over RPC, with timeouts.
+
+To apply both to a deployed cloud:
+
+```bash
+sudo LAB_MODE=1 bash 02_deploy_openstack_3NODE.sh --config-only
+# on node01, with the Kolla venv active:
+kolla-ansible deploy -i /etc/kolla/multinode --configdir /etc/kolla --tags haproxy       # sysctl tcp_retries2
+kolla-ansible reconfigure -i /etc/kolla/multinode --configdir /etc/kolla --tags cinder   # restarts the Cinder containers
+```
+
+## `globals.yml` Regeneration
+
+Step 02 rewrites `/etc/kolla/globals.yml` from scratch. Before that it saves a dated copy (`globals.yml.<date>.bak`, last 10 kept). Top-level keys found in the old file but not generated by step 02 (added by hand or by a runbook) are appended at the end of the new file in a "CONSERVATE" block and listed as a warning; keys present in both with a different value are listed too (step 02 wins). `enable_mariabackup` is now generated (`"yes"` by default, `ENABLE_MARIABACKUP=no` to turn it off). For stable local settings prefer `/etc/kolla/globals.d/<name>.yml`, which Kolla reads and step 02 never touches.
+
+Step 02 also regenerates `/etc/kolla/config/neutron.conf`, `neutron/ml2_conf.ini`, `cinder.conf` and `nova/<host>/nova.conf`: hand edits to those files are overwritten.
+
 ## Skyline — Dashboard
 
 Skyline is enabled by default from step 02 (`enable_skyline: "yes"`); Horizon remains active.
@@ -604,7 +644,7 @@ It also removes the per-host values cephadm already wrote (`osd/host:<node>`), w
 - **Proxy:** revised `configura_proxy.sh`, step 00 proxy egress checks (3 retries), step 01 Docker drop-ins, topology-derived `NO_PROXY`.
 - **Network diagnostics:** added `verifica_rete_nodi.sh` (ping, MTU, ports, physical bond state).
 - **Lab specs:** short hostnames (non-FQDN), 40 GB boot disks, 6-octet MAC addresses, `host-passthrough` virtualization.
-- **2026-12-04 (lab stability, see CHANGELOG):** lab Nova reservation 16 GB per control node and no RAM overcommit; fixed `osd_memory_target`; lab chrony `makestep 1.0 -1`; new `07_ripartenza_cluster.sh`; step 01 keeps the Masakari inventory; step 04 redeploys Skyline.
+- **2026-12-04 (lab stability, see CHANGELOG):** lab Nova reservation 16 GB per control node and no RAM overcommit; fixed `osd_memory_target`; lab chrony `makestep 1.0 -1`; new `07_ripartenza_cluster.sh`; step 01 keeps the Masakari inventory; step 04 redeploys Skyline. Later the same day: Cinder DB timeouts and `tcp_retries2` for VIP failover, Masakari host monitor sampling, `enable_mariabackup` generated and hand-added `globals.yml` keys preserved, `07` fixes stuck Cinder services and Masakari maintenance.
 
 ---
 

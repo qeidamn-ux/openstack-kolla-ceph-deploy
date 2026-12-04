@@ -95,6 +95,13 @@ BARBICAN_CRYPTO_PLUGIN="simple_crypto"
 # NB: sul ferro/prod valuta 'valkey' se la release lo supporta come ruolo.
 COORD_BACKEND="redis"     # redis | valkey | etcd
 
+## DAVE
+# --- Resilienza al failover del VIP / interruzioni brevi del DB -------------
+# Vedi generate_cinder_override() e haproxy_host_ipv4_tcp_retries2 nel globals.
+TCP_RETRIES2="${TCP_RETRIES2:-6}"
+CINDER_DB_TIMEOUT="${CINDER_DB_TIMEOUT:-30}"   # secondi: read/write timeout PyMySQL dei servizi Cinder
+## DAVE
+
 # --- LAB_MODE: adatta al lab con VM annidate --------------------------------
 # In lab: reservation minima (le VM hanno poca RAM) e virt_type RILEVATO a runtime
 # da detect_virt_type() -> kvm se i compute espongono /dev/kvm (virt annidata),
@@ -221,6 +228,82 @@ octavia_flag() {
 }
 ## DAVE
 
+## DAVE
+# ------------------------- 1a. globals: chiavi aggiunte a mano --------------
+# Il 02 riscrive globals.yml da zero. Una chiave aggiunta a mano o da un runbook (es.
+# enable_mariabackup, collaudo del 4 dicembre: OPS-02 fallito dopo un '02 --config-only')
+# andava persa senza avviso. Ora:
+#   - prima di riscrivere si salva una copia datata (globals.yml.<data>.bak, ultime 10);
+#   - le chiavi di primo livello presenti nel vecchio file e ASSENTI nel nuovo vengono
+#     riaccodate in fondo, in un blocco "conservate", con il loro valore (anche multiriga);
+#   - le chiavi presenti in entrambi con valore diverso: vince il 02, ma si elencano.
+# Per impostazioni locali stabili meglio /etc/kolla/globals.d/*.yml: Kolla lo legge e il 02
+# non lo tocca mai.
+GLOBALS_BAK=""
+snapshot_globals() {
+  GLOBALS_BAK="/etc/kolla/globals.yml.$(date +%Y%m%d-%H%M%S).bak"
+  if ssh_dep "test -s /etc/kolla/globals.yml && cp -p /etc/kolla/globals.yml ${GLOBALS_BAK} \
+              && ls -1t /etc/kolla/globals.yml.*.bak | tail -n +11 | xargs -r rm -f" </dev/null 2>/dev/null; then
+    log_info "copia del globals precedente: ${GLOBALS_BAK}"
+  else
+    GLOBALS_BAK=""   # prima generazione: niente da conservare
+  fi
+}
+
+preserve_globals_keys() {
+  [ -n "$GLOBALS_BAK" ] || return 0
+  local out
+  out="$(ssh_dep "python3 - '${GLOBALS_BAK}' /etc/kolla/globals.yml" << 'PYG' 2>&1
+import re, sys
+old_path, new_path = sys.argv[1:3]
+KEY = re.compile(r'^([A-Za-z_][A-Za-z0-9_]*)\s*:')
+def blocks(path):
+    """chiave di primo livello -> righe (la riga della chiave + continuazioni indentate)"""
+    res, cur = {}, None
+    for line in open(path).read().split('\n'):
+        m = KEY.match(line)
+        if m:
+            cur = m.group(1); res[cur] = [line]
+        elif cur and (line.startswith((' ', '\t', '-')) ):
+            res[cur].append(line)
+        else:
+            cur = None
+    return res
+def norm(lines):
+    return '\n'.join(l.split(' #')[0].rstrip() for l in lines).strip()
+old, new = blocks(old_path), blocks(new_path)
+kept = [k for k in old if k not in new]
+changed = [k for k in old if k in new and norm(old[k]) != norm(new[k])]
+if kept:
+    with open(new_path, 'a') as f:
+        f.write('\n###############################################################################\n')
+        f.write('# CONSERVATE dal globals.yml precedente (aggiunte a mano o da runbook, non generate\n')
+        f.write('# dal 02). Meglio spostarle in /etc/kolla/globals.d/<nome>.yml.\n')
+        f.write('###############################################################################\n')
+        for k in kept:
+            f.write('\n'.join(old[k]).rstrip() + '\n')
+print('KEPT ' + ' '.join(kept))
+print('CHANGED ' + ' '.join(changed))
+PYG
+)"
+  case "$out" in
+    *KEPT*) ;;
+    *) log_error "confronto con il globals precedente fallito: ${out}"
+       log_error "  il vecchio file e' in ${GLOBALS_BAK}: controlla a mano le chiavi mancanti"; return 1 ;;
+  esac
+  local kept changed
+  kept="$(echo "$out" | sed -n 's/^KEPT *//p')"; changed="$(echo "$out" | sed -n 's/^CHANGED *//p')"
+  if [ -n "$kept" ]; then
+    log_warn "chiavi non generate dal 02, CONSERVATE dal globals precedente: ${kept}"
+    log_warn "  (spostale in /etc/kolla/globals.d/ per renderle esplicite)"
+  else
+    log_ok "nessuna chiave aggiunta a mano da conservare"
+  fi
+  [ -n "$changed" ] && log_warn "chiavi con valore diverso dal globals precedente (vince il 02): ${changed}  -> confronto: diff ${GLOBALS_BAK} /etc/kolla/globals.yml"
+  return 0
+}
+## DAVE
+
 generate_globals() {
   log_step "Generazione /etc/kolla/globals.yml (OVN + Barbican + External Ceph)"
   ## DAVE
@@ -230,6 +313,8 @@ generate_globals() {
   case "$SKYLINE_YN" in yes|no) ;; *) log_warn "ENABLE_SKYLINE='${SKYLINE_YN}' non valido: uso yes"; SKYLINE_YN=yes ;; esac
   [ "$MASAKARI_YN" = yes ] && log_info "enable_masakari: yes conservato (gestito dal 04)"
   local OCTAVIA_YN; OCTAVIA_YN="$(octavia_flag)"
+  local MARIABACKUP_YN="${ENABLE_MARIABACKUP:-yes}"
+  case "$MARIABACKUP_YN" in yes|no) ;; *) log_warn "ENABLE_MARIABACKUP='${MARIABACKUP_YN}' non valido: uso yes"; MARIABACKUP_YN=yes ;; esac
   [ "$OCTAVIA_YN" = yes ] && log_info "enable_octavia: yes conservato (gestito dal 06)"
   ## DAVE
   ## DAVE - NTP_LOCAL_MASTER: il nodo master usa chrony con 'local stratum' (nessuna sorgente esterna), quindi
@@ -281,6 +366,14 @@ keepalived_virtual_router_id: "${VRRP_ROUTER_ID}"
 enable_haproxy: "yes"
 enable_keepalived: "{{ enable_haproxy | bool }}"
 haproxy_max_connections: 40000
+## DAVE
+# Connessioni TCP verso il VIP che non muoiono dopo lo spostamento del VIP (bug Kolla 1917068,
+# consigliato nella guida HAProxy di Kolla): un client sul nodo che PERDE il VIP ha socket con
+# sorgente = VIP; dopo il failover i pacchetti escono verso il nuovo titolare, che li scarta, e la
+# connessione resta appesa fino a tcp_retries2 (default 15, circa 15 minuti). 6 = circa 25 s.
+# Kolla lo applica come sysctl sui nodi loadbalancer (play con tag haproxy/loadbalancer).
+haproxy_host_ipv4_tcp_retries2: "${TCP_RETRIES2:-6}"
+## DAVE
 
 ###############################################################################
 # Servizi core in scope
@@ -396,6 +489,11 @@ nova_compute_virt_type: "${NOVA_VIRT_TYPE}"
 ###############################################################################
 
 enable_mariadb: "yes"            # Galera su ${#CONTROL_NODES[@]} nodi
+## DAVE
+# Backup del DB (kolla-ansible mariadb_backup, collaudo OPS-02). Prima si aggiungeva a mano e
+# un rilancio del 02 lo cancellava. ENABLE_MARIABACKUP=no per spegnerlo.
+enable_mariabackup: "${MARIABACKUP_YN}"
+## DAVE
 enable_rabbitmq: "yes"           # cluster su ${#CONTROL_NODES[@]} nodi
 enable_memcached: "yes"
 
@@ -511,6 +609,32 @@ physical_network_mtus = physnet1:${NEUTRON_PHYSNET1_MTU}
 EOF
   log_ok "neutron.conf: global_physnet_mtu=${NEUTRON_GLOBAL_PHYSNET_MTU}; ml2: path_mtu=${NEUTRON_PATH_MTU} -> tenant ${NEUTRON_PHYSNET1_MTU}"
 }
+
+## DAVE
+# ------------------------- 2c. Override Cinder (timeout DB) -----------------
+# cinder-volume, cinder-backup e cinder-scheduler mandano il battito (report_state, ogni
+# 10 s) scrivendo DIRETTAMENTE nel DB, da un solo green thread. PyMySQL di default non ha
+# timeout di lettura: se una query resta appesa su una connessione morta (VIP spostato,
+# ProxySQL/MariaDB riavviati a meta' query) il thread si blocca, il battito si ferma e il
+# servizio risulta "down" mentre il container resta healthy. Nova non ne soffre perche'
+# nova-compute passa dal conductor via RPC (con timeout). Con read/write_timeout la query
+# appesa fallisce, oslo.db la traduce in DBConnectionError, report_state la intercetta e al
+# giro successivo riapre la connessione.
+# /etc/kolla/config/cinder.conf vale per tutti i servizi Cinder (anche l'API).
+generate_cinder_override() {
+  log_step "Override Cinder (cinder.conf: timeout delle connessioni al DB)"
+  [[ "$CINDER_DB_TIMEOUT" =~ ^[0-9]+$ ]] && [ "$CINDER_DB_TIMEOUT" -ge 10 ] \
+    || { log_error "CINDER_DB_TIMEOUT='${CINDER_DB_TIMEOUT}' non valido (secondi, almeno 10)"; exit 1; }
+  ssh_dep "cat > /etc/kolla/config/cinder.conf" << EOF
+# GENERATO da 02_deploy_openstack_3NODE.sh
+[database]
+# Una query appesa (connessione morta dopo un failover del VIP o del DB) fallisce entro
+# ${CINDER_DB_TIMEOUT} s invece di bloccare per sempre il battito di cinder-volume/backup.
+connection_parameters = read_timeout=${CINDER_DB_TIMEOUT}&write_timeout=${CINDER_DB_TIMEOUT}
+EOF
+  log_ok "cinder.conf: read_timeout=write_timeout=${CINDER_DB_TIMEOUT}s sulle connessioni al DB"
+}
+## DAVE
 
 # ------------------------- 3. Password --------------------------------------
 generate_passwords() {
@@ -838,9 +962,12 @@ main() {
   topo_summary
   precheck
   detect_virt_type
+  snapshot_globals
   generate_globals
+  preserve_globals_keys || exit 1
   generate_nova_reservation
   generate_neutron_override
+  generate_cinder_override
   if [ "$CONFIG_ONLY" = 1 ]; then
     log_warn "--config-only: generati globals e override, mi fermo qui."
     exit 0

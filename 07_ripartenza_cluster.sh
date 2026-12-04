@@ -24,6 +24,11 @@
 #     5. riavvia a rotazione (un nodo alla volta) le API con connessioni al DB:
 #        solo se c'e' stato un recupero, o con --riavvia-api
 #     6. RabbitMQ: controlla che il cluster abbia tutti i nodi (solo verifica)
+#     6b. Cinder: un servizio abilitato ma "down" (battito fermo dopo un'interruzione
+#        del DB, container healthy) viene riavviato sul suo nodo
+#     6c. Masakari: un host lasciato in on_maintenance da una notifica fallita viene
+#        rimesso in servizio SOLO se il suo nova-compute e' up (nodo vivo); riabilita
+#        anche nova-compute se Masakari l'aveva disabilitato
 #     7. verifica finale: Galera, servizi compute, agent di rete, container
 #        unhealthy/in restart, Ceph. Exit 0 solo se tutto e' a posto.
 #
@@ -75,7 +80,7 @@ for arg in "$@"; do
     --verifica|--verify) VERIFY_ONLY=1 ;;
     --riavvia-api)       FORCE_API=1 ;;
     --yes)               ASSUME_YES=1 ;;
-    --help|-h)           sed -n '2,41p' "$0"; exit 0 ;;
+    --help|-h)           sed -n '2,46p' "$0"; exit 0 ;;
     *) log_error "Opzione sconosciuta: $arg"; exit 1 ;;
   esac
 done
@@ -264,6 +269,86 @@ check_rabbitmq() {
   fi
 }
 
+# ------------------------- 6b. Cinder ----------------------------------------
+# Seconda difesa (la prima e' il timeout DB in cinder.conf, scritto dal 02): un servizio
+# Cinder abilitato ma "down" con il container in esecuzione ha il battito bloccato.
+fix_cinder() {
+  log_step "Servizi Cinder"
+  local out down host bin cont ip t0 still
+  out="$(osc "openstack volume service list -f json" 2>/dev/null)"
+  [ -n "$out" ] || { log_fail "API Cinder non risponde (openstack volume service list)"; FAILS=$((FAILS+1)); return 0; }
+  down="$(echo "$out" | python3 -c '
+import json,sys
+for s in json.load(sys.stdin):
+    if s.get("Status")=="enabled" and s.get("State")!="up":
+        print(s["Binary"]+" "+s["Host"].split("@")[0])' 2>/dev/null)"
+  if [ -z "$down" ]; then log_ok "servizi Cinder tutti up"; return 0; fi
+  if [ "$VERIFY_ONLY" = 1 ]; then
+    log_fail "servizi Cinder giu: $(echo "$down" | tr '\n' ' ')(senza --verifica li riavvierei)"; FAILS=$((FAILS+1)); return 0
+  fi
+  while read -r bin host; do
+    [ -n "$bin" ] || continue
+    cont="${bin//-/_}"
+    _in_array "$host" "${ALL_NODES[@]}" || { log_warn "${bin}@${host}: host non in topologia, salto"; continue; }
+    ip="$(mgmt_ip "$host")"
+    if ssh_node "$ip" "docker restart ${cont}" </dev/null >/dev/null 2>&1; then
+      log_info "${bin}@${host} down: riavviato il container ${cont}"
+    else
+      log_fail "${bin}@${host}: riavvio di ${cont} non riuscito"; FAILS=$((FAILS+1))
+    fi
+  done <<< "$down"
+  t0=$(date +%s)
+  while :; do
+    sleep 10
+    still="$(osc "openstack volume service list -f json" 2>/dev/null | python3 -c '
+import json,sys
+print(" ".join(s["Binary"]+"@"+s["Host"] for s in json.load(sys.stdin) if s.get("Status")=="enabled" and s.get("State")!="up"))' 2>/dev/null)"
+    [ -z "$still" ] && { log_ok "servizi Cinder di nuovo up"; return 0; }
+    [ $(( $(date +%s) - t0 )) -ge 180 ] && break
+  done
+  log_fail "servizi Cinder ancora giu dopo il riavvio: ${still}"; FAILS=$((FAILS+1))
+}
+
+# ------------------------- 6c. Masakari --------------------------------------
+fix_masakari() {
+  local segs seg hosts name uuid st
+  segs="$(osc "openstack segment list -f value -c uuid" 2>/dev/null)" || return 0
+  [ -n "$segs" ] || return 0
+  log_step "Masakari: host in manutenzione"
+  local any=0
+  for seg in $segs; do
+    hosts="$(osc "openstack segment host list ${seg} -f json" 2>/dev/null | python3 -c '
+import json,sys
+for h in json.load(sys.stdin):
+    if h.get("on_maintenance") in (True,"True","true"):
+        print(h["name"]+" "+h["uuid"])' 2>/dev/null)"
+    while read -r name uuid; do
+      [ -n "$name" ] || continue
+      any=1
+      st="$(osc "openstack compute service list --service nova-compute --host ${name} -f value -c State -c Status" 2>/dev/null)"
+      case "$st" in
+        up*) ;;
+        *) log_warn "${name}: on_maintenance=True e nova-compute non up (${st:-?}): lo lascio (guasto vero?)"; continue ;;
+      esac
+      if [ "$VERIFY_ONLY" = 1 ]; then
+        log_fail "${name}: on_maintenance=True con nova-compute vivo (${st}): senza --verifica lo rimetterei in servizio"
+        FAILS=$((FAILS+1)); continue
+      fi
+      case "$st" in
+        *disabled*) osc "openstack compute service set --enable ${name} nova-compute" >/dev/null 2>&1 \
+                      && log_info "${name}: nova-compute riabilitato" ;;
+      esac
+      if osc "openstack segment host update --on_maintenance False ${seg} ${uuid}" >/dev/null 2>&1; then
+        log_ok "${name}: on_maintenance=False (nodo vivo, notifica di guasto non valida)"
+      else
+        log_fail "${name}: impossibile togliere on_maintenance"; FAILS=$((FAILS+1))
+      fi
+    done <<< "$hosts"
+  done
+  [ "$any" = 0 ] && log_ok "nessun host in manutenzione"
+  return 0
+}
+
 # ------------------------- 7. verifica finale --------------------------------
 final_check() {
   log_step "Verifica finale"
@@ -308,6 +393,8 @@ main() {
   recover_galera
   restart_apis
   check_rabbitmq
+  fix_cinder
+  fix_masakari
   final_check
   echo
   if [ "$FAILS" -eq 0 ]; then

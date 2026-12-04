@@ -60,6 +60,10 @@ TEST_FLAVOR="m1.tiny"
 DEPLOY_TAGS="common,haproxy,hacluster,masakari"   # + skyline se attivo: vedi deploy_tags()
 DEPLOY_TIMEOUT=1800
 MASAKARI_API_PORT=15868                 # masakari_api_port di Kolla
+## DAVE
+MASAKARI_HM_INTERVAL="${MASAKARI_HM_INTERVAL:-30}"   # secondi tra due controlli del host monitor
+MASAKARI_HM_SAMPLES="${MASAKARI_HM_SAMPLES:-3}"      # campioni offline consecutivi prima di notificare
+## DAVE
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; BLUE='\033[0;34m'; NC='\033[0m'
 log_info()  { echo -e "${GREEN}[INFO]${NC}  $*"; }
@@ -233,11 +237,24 @@ process_all_instances = ${all_inst}
 EOF
   log_ok "masakari.conf: evacuate_all_instances=process_all_instances=${all_inst}"
 
+  ## DAVE
+  # Campionamento del host monitor. Default masakari-monitors: un controllo ogni 60 s e
+  # notifica al PRIMO campione "offline". Un riavvio di Docker su un nodo (o un deploy che
+  # riavvia hacluster_corosync) toglie quel nodo da Corosync per 30-60 s: senza fencing
+  # (Fase A) il monitor non puo' verificare e notifica subito COMPUTE_HOST STOPPED. Masakari
+  # disabilita nova-compute, mette l'host in on_maintenance e prova a evacuare; l'evacuazione
+  # fallisce (nova-compute e' ancora vivo) e l'host resta in manutenzione (collaudo del
+  # 4 dicembre, CEPH-12 su node02). Con 3 campioni a 30 s serve un'assenza di circa 60-90 s,
+  # che e' anche il minimo per evacuare: Nova rifiuta l'evacuate finche' nova-compute non
+  # risulta down (service_down_time 60 s).
+  local hm_sampling="monitoring_interval = ${MASAKARI_HM_INTERVAL}
+monitoring_samples = ${MASAKARI_HM_SAMPLES}"
+  ## DAVE
   if [ "$HA_MODE" = hyperconverged ]; then
     # Kolla imposta restrict_to_remotes=true: il monitor guarderebbe SOLO i
     # pacemaker-remote. Qui non ce ne sono (tutti membri pieni): senza questo
     # override il host monitor non vedrebbe nessun nodo e non notificherebbe nulla.
-    ssh_dep "cat > /etc/kolla/config/masakari/masakari-monitors.conf" << 'EOF'
+    ssh_dep "cat > /etc/kolla/config/masakari/masakari-monitors.conf" << EOF
 # GENERATO da 04_masakari.sh — topologia iperconvergente (control = compute)
 [host]
 # false: monitora i membri pieni del cluster (via cibadmin), non i pacemaker-remote
@@ -245,15 +262,21 @@ restrict_to_remotes = false
 # Fase A: nessun fencing configurato in Pacemaker -> controllo IPMI disattivo.
 # Passare a false SOLO dopo la Fase B (fence_ipmilan verificato).
 disable_ipmi_check = true
+# Notifica solo dopo ${MASAKARI_HM_SAMPLES} campioni offline consecutivi (vedi 04_masakari.sh)
+${hm_sampling}
 EOF
     log_ok "masakari-monitors.conf: restrict_to_remotes=false (nodi = membri pieni del cluster)"
   else
-    # control isolato: valgono i default Kolla (compute = pacemaker-remote,
-    # restrict_to_remotes=true). Se c'e' un override nostro precedente, via.
-    ssh_dep "grep -q 'GENERATO da 04_masakari.sh' /etc/kolla/config/masakari/masakari-monitors.conf 2>/dev/null \
-             && rm -f /etc/kolla/config/masakari/masakari-monitors.conf; true"
+    # control isolato: per il resto valgono i default Kolla (compute = pacemaker-remote,
+    # restrict_to_remotes=true); si scrive solo il campionamento.
+    ssh_dep "cat > /etc/kolla/config/masakari/masakari-monitors.conf" << EOF
+# GENERATO da 04_masakari.sh — control isolato: default Kolla tranne il campionamento
+[host]
+${hm_sampling}
+EOF
     log_ok "control isolato: default Kolla (compute = pacemaker-remote)"
   fi
+  log_ok "hostmonitor: notifica dopo ${MASAKARI_HM_SAMPLES} campioni offline a ${MASAKARI_HM_INTERVAL}s"
 }
 
 # ------------------------- 4. password + client -----------------------------
@@ -367,7 +390,7 @@ verify() {
     || { log_fail "openstack segment list fallisce (endpoint/keystone)"; fails=$((fails+1)); }
 
   # hostmonitor: la configurazione effettiva deve corrispondere alla modalita'
-  local hm; hm="$(ssh_node "$first" "docker exec masakari_hostmonitor grep -E '^(restrict_to_remotes|pacemaker_node_type|disable_ipmi_check)' /etc/masakari-monitors/masakari-monitors.conf" 2>/dev/null)"
+  local hm; hm="$(ssh_node "$first" "docker exec masakari_hostmonitor grep -E '^(restrict_to_remotes|pacemaker_node_type|disable_ipmi_check|monitoring_samples)' /etc/masakari-monitors/masakari-monitors.conf" 2>/dev/null)"
   if [ "$HA_MODE" = hyperconverged ]; then
     echo "$hm" | grep -qE 'restrict_to_remotes *= *[Ff]alse' \
       && log_ok "hostmonitor: restrict_to_remotes=false" \
@@ -379,6 +402,9 @@ verify() {
   fi
   echo "$hm" | grep -qE 'disable_ipmi_check *= *[Tt]rue' \
     && log_warn "disable_ipmi_check=true: FENCING NON ATTIVO (Fase A)"
+  echo "$hm" | grep -qE "monitoring_samples *= *${MASAKARI_HM_SAMPLES}\$" \
+    && log_ok "hostmonitor: monitoring_samples=${MASAKARI_HM_SAMPLES}" \
+    || log_warn "hostmonitor: monitoring_samples non e' ${MASAKARI_HM_SAMPLES} (un riavvio di Docker su un nodo puo' generare una notifica di guasto)"
 
   if [ "$fails" = 0 ]; then log_ok "Masakari operativo"; return 0; fi
   log_error "${fails} verifiche fallite"; return 1

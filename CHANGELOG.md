@@ -463,3 +463,51 @@ Galera che non riparte dopo lo spegnimento dei tre nodi. Preparano l'aggiunta di
   e `07_ripartenza_cluster.sh` con ssh simulato (cluster sano, Galera giu' in lab, Galera giu' sul ferro con
   conferma negata, `--verifica`). Da provare sul lab: `07` dopo uno spegnimento vero, `01b --osd-memory`,
   `00 --ntp-only` con il nuovo makestep, reservation applicata con `reconfigure --tags nova`.
+
+## v1.7 — aggiornamento 2026-12-04 pomeriggio (collaudo 20261204-0955)
+
+### Corretto
+- **Cinder "down" dopo un'interruzione breve del DB** (tre volte in due giorni: cinder-backup su node03,
+  cinder-volume su node02 durante il deploy di Octavia, cinder-volume e cinder-backup su node01 dopo HA-06,
+  container sempre healthy). cinder-volume/backup/scheduler scrivono il battito (`report_state`) direttamente
+  nel DB da un solo green thread; `report_state` intercetta ogni eccezione, quindi il battito si ferma solo se
+  una query resta APPESA. PyMySQL non ha timeout di lettura e una connessione verso il VIP rimasta senza
+  peer (VIP spostato, ProxySQL/MariaDB riavviati) aspetta fino a `tcp_retries2` (circa 15 minuti). Nova non ne
+  soffre: nova-compute passa dal conductor via RPC, con timeout. Correzioni nel `02`:
+  - `/etc/kolla/config/cinder.conf`: `[database] connection_parameters = read_timeout=30&write_timeout=30`
+    (`CINDER_DB_TIMEOUT`). Una query appesa diventa `DBConnectionError` entro 30 s e al giro successivo il
+    battito riparte su una connessione nuova.
+  - `globals.yml`: `haproxy_host_ipv4_tcp_retries2: "6"` (`TCP_RETRIES2`), la correzione documentata da Kolla
+    per le connessioni che non muoiono dopo lo spostamento del VIP (bug 1917068): circa 25 s invece di 15 minuti.
+  - Coordinamento Redis escluso come causa: Kolla usa gia' `socket_timeout=60&retry_on_timeout=yes` e il
+    battito non passa da tooz.
+- **Masakari: notifica COMPUTE_HOST STOPPED su node02 alle 10:49:44, finita `failed`, node02 in
+  `on_maintenance`.** Non viene da HA-06 (il failover del VIP e' iniziato alle 10:50:31) ma da CEPH-12, che alle
+  10:49:15 ha riavviato Docker su node02: hacluster_corosync/pacemaker di node02 sono spariti per alcune decine
+  di secondi e il host monitor (default Kolla: un controllo ogni 60 s, notifica al primo campione offline,
+  senza IPMI in Fase A) l'ha preso per un guasto. Masakari ha disabilitato nova-compute, messo l'host in
+  manutenzione e tentato l'evacuazione, rifiutata da Nova perche' nova-compute era vivo. Il `04` ora scrive
+  `monitoring_interval = 30` e `monitoring_samples = 3` (`MASAKARI_HM_INTERVAL`, `MASAKARI_HM_SAMPLES`) anche
+  con control isolato, e la verifica controlla `monitoring_samples`. La configurazione di Corosync/hostmonitor
+  per i 3 nodi (restrict_to_remotes=false, tutti membri pieni) era corretta.
+- **`enable_mariabackup` perso dopo `02 --config-only`** (OPS-02 fallito: "enable_mariabackup non impostato").
+  Il `02` riscrive `globals.yml` da zero e conservava solo enable_masakari ed enable_octavia. Ora:
+  - `enable_mariabackup` e' generato (`"yes"` di default, `ENABLE_MARIABACKUP=no` per spegnerlo). **Cambia
+    anche il ferro**: se in produzione non era attivo, il primo deploy completo crea utente e permessi di backup;
+  - prima di riscrivere salva `globals.yml.<data>.bak` (ultime 10);
+  - le chiavi di primo livello del vecchio file non generate dal `02` vengono riaccodate in un blocco
+    "CONSERVATE" e segnalate; quelle con valore diverso vengono elencate (vince il `02`).
+  Per le impostazioni locali stabili si consiglia `/etc/kolla/globals.d/<nome>.yml`, che il `02` non tocca.
+
+### Aggiunto
+- `07_ripartenza_cluster.sh`, seconda difesa: riavvia i servizi Cinder abilitati ma "down" sul loro nodo e
+  attende che tornino up; rimette in servizio gli host Masakari in `on_maintenance` (e riabilita nova-compute)
+  solo se il loro nova-compute e' up. Con `--verifica` li segnala soltanto. Si puo' lanciare anche dopo un
+  failover del VIP: con Galera sana salta il recupero.
+
+### Non provato
+- Verificato offline: `test_render.sh` (189 PASS, 0 FAIL), shellcheck, `07` con ssh simulato (Cinder giu' e host
+  in manutenzione, sia `--verifica` sia correzione), fusione del globals su file di prova (chiavi multiriga,
+  idempotenza al secondo giro), coercizione di `read_timeout` a intero in SQLAlchemy 2.0 + PyMySQL. Da provare
+  sul lab: HA-06 e CEPH-12 ripetuti dopo `02 --config-only`, `deploy --tags haproxy`, `reconfigure --tags cinder`
+  e il rilancio del `04`.

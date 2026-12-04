@@ -33,6 +33,7 @@
 #   USO:  sudo bash 01b_setup_ceph_3NODE.sh
 #         sudo bash 01b_setup_ceph_3NODE.sh --discover-disks  # solo analisi dischi
 #         sudo bash 01b_setup_ceph_3NODE.sh --zap-osd   # riusa anche dischi con dati (li CANCELLA)
+#         sudo bash 01b_setup_ceph_3NODE.sh --osd-memory  # solo memoria OSD (cluster esistente)
 #
 #   DISCHI: di default cerca gli SSD da ~1.92TB del progetto. Se i nodi ne hanno
 #   di diversi, mostra cosa trova, propone i gruppi uguali su tutti i nodi e
@@ -56,6 +57,9 @@ secret_ok() { [ "${#1}" -ge 8 ] && case "$1" in *[\'\"\\\$\`\ ]*) return 1 ;; es
 if ! secret_ok "$DASHBOARD_PASS"; then
   echo "ERRORE: DASHBOARD_PASS non valida (almeno 8 caratteri, senza apici, virgolette, backslash, \$, backtick, spazi). Controlla ${SECRETS_CONF}." >&2; exit 1
 fi
+# Sul ferro il default da laboratorio non blocca (comportamento invariato) ma va segnalato.
+[ "${LAB_MODE:-0}" != 1 ] && [ "$DASHBOARD_PASS" = "Ceph@Lab2026!" ] \
+  && echo "[WARN]  DASHBOARD_PASS e' il default da laboratorio (pubblico nel repo): impostala in ${SECRETS_CONF}" >&2
 ## DAVE
 
 # derivati dalla topologia
@@ -116,11 +120,23 @@ esac
 
 ZAP_OSD=0
 DISCOVER_DISKS=0
+OSD_MEMORY_ONLY=0
+## DAVE
+# MEMORIA OSD: valore FISSO per OSD, coerente con la reservation Nova del 02 (4 GB/OSD).
+# Prima era osd_memory_target_autotune=true: cephadm da' agli OSD il 70% della RAM del
+# nodo (autotune_memory_target_ratio 0.7, pensato per nodi di solo storage) senza
+# contare i container Kolla. Su un nodo iperconvergente gli OSD possono crescere fino a
+# occupare la RAM che Nova crede libera: OOM (lab da 32 GB con 1 OSD: ~20 GB di target).
+OSD_MEMORY_TARGET_MB="${OSD_MEMORY_TARGET_MB:-4096}"
+[[ "$OSD_MEMORY_TARGET_MB" =~ ^[0-9]+$ ]] && [ "$OSD_MEMORY_TARGET_MB" -ge 2048 ] \
+  || { echo "[ERROR] OSD_MEMORY_TARGET_MB='${OSD_MEMORY_TARGET_MB}' non valido (numero in MB, almeno 2048)"; exit 1; }
+## DAVE
 for arg in "$@"; do
   case "$arg" in
     --zap-osd) ZAP_OSD=1 ;;
     --discover-disks) DISCOVER_DISKS=1 ;;
-    --help|-h) sed -n '2,40p' "$0"; exit 0 ;;
+    --osd-memory) OSD_MEMORY_ONLY=1 ;;
+    --help|-h) sed -n '2,41p' "$0"; exit 0 ;;
     *) echo "Opzione sconosciuta: $arg"; exit 1 ;;
   esac
 done
@@ -417,12 +433,38 @@ cephadm --image "${IMG}" bootstrap \
 ceph config set global container_image "${IMG}"
 ceph config set global public_network  "${CEPH_PUBLIC_NET}"
 ceph config set global cluster_network "${CEPH_CLUSTER_NET}"
-# Con poca RAM (lab: 16GB, 7 OSD/nodo) evita che gli OSD saturino la memoria:
-# cephadm dimensiona osd_memory_target sulla RAM disponibile. Innocuo sul ferro.
-ceph config set osd osd_memory_target_autotune true
+# Memoria OSD: valore fisso, non autotune (vedi OSD_MEMORY_TARGET_MB e tune_osd_memory).
 echo "[OK] bootstrap completato (public=${CEPH_PUBLIC_NET} cluster=${CEPH_CLUSTER_NET})"
 ENDSSH
 }
+
+## DAVE
+# -----------------------------------------------------------------------------
+# 3b. Memoria OSD fissa (idempotente, anche su cluster gia' esistente).
+#     Spegne l'autotune, toglie i valori per host che cephadm aveva gia' scritto
+#     (osd/host:<nodo>, altrimenti vincerebbero sul valore globale) e imposta il target.
+#     Il valore vale subito per gli OSD in esecuzione (non serve riavviarli).
+# -----------------------------------------------------------------------------
+tune_osd_memory() {
+  log_step "Memoria OSD: osd_memory_target = ${OSD_MEMORY_TARGET_MB} MB (autotune spento)"
+  local out
+  out="$(ssh_ceph "TARGET_B=$((OSD_MEMORY_TARGET_MB * 1024 * 1024)) bash" << 'ENDSSH' 2>&1
+set -e
+ceph config set osd osd_memory_target_autotune false
+for h in $(ceph orch host ls 2>/dev/null | awk 'NR>1 && $1!~/^[0-9]+$/ {print $1}'); do
+  ceph config rm "osd/host:${h}" osd_memory_target 2>/dev/null || true
+done
+ceph config set osd osd_memory_target "${TARGET_B}"
+echo "__OSDMEM_OK__ $(ceph config get osd osd_memory_target)"
+ENDSSH
+)"
+  if echo "$out" | grep -q "__OSDMEM_OK__"; then
+    log_ok "osd_memory_target: $(echo "$out" | awk '/__OSDMEM_OK__/{print $2}') byte"
+  else
+    log_error "impostazione memoria OSD fallita:"; echo "$out" | sed 's/^/    | /'; exit 1
+  fi
+}
+## DAVE
 
 # -----------------------------------------------------------------------------
 # 4. Autorizza ceph.pub sui nodi e li aggiunge all'orchestratore per IP MGMT.
@@ -834,11 +876,16 @@ main() {
     check_disks report
     exit 0
   fi
+  if [ "$OSD_MEMORY_ONLY" = 1 ]; then   # solo memoria OSD su un cluster gia' attivo
+    tune_osd_memory
+    exit 0
+  fi
   precheck
   check_disks gate                    # prima di creare qualsiasi cosa
   prep_ceph_hosts
   install_cephadm
   bootstrap_cluster
+  tune_osd_memory
   add_hosts
   place_mon_mgr
   deploy_osd

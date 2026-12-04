@@ -325,6 +325,21 @@ ENDSSH
     FAILURES=$((FAILURES+1)); return 1
   fi
   log_ok "inventory /etc/kolla/multinode: control=${#CONTROL_NODES[@]} compute=${#COMPUTE_NODES[@]} storage=${#STORAGE_NODES[@]}"
+  ## DAVE
+  # Il template Kolla rimette [hacluster-remote:children] = compute. Se Masakari e' gia'
+  # attivo (il 04 ha scritto enable_masakari: yes, che il 02 conserva), con nodi
+  # control=compute il deploy successivo metterebbe pacemaker_remote sugli stessi
+  # membri del cluster Corosync. Si riapplica la stessa correzione del 04.
+  if ssh_key "$ip" "grep -Eq '^enable_masakari: *\"yes\"' /etc/kolla/globals.yml" </dev/null 2>/dev/null; then
+    log_info "enable_masakari: yes nel globals: riapplico [hacluster-remote] del 04"
+    if bash "$(dirname "$0")/04_masakari.sh" --inventory-only 2>&1 | sed 's/^/      | /'; [ "${PIPESTATUS[0]}" -eq 0 ]; then
+      log_ok "inventory adattato a Masakari"
+    else
+      log_fail "adattamento inventory per Masakari fallito: lancia '04_masakari.sh --inventory-only'"
+      FAILURES=$((FAILURES+1)); return 1
+    fi
+  fi
+  ## DAVE
 }
 
 # ------------------------- FASE 8: ansible.cfg ------------------------------

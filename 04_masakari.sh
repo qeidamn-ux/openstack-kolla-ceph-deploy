@@ -36,6 +36,7 @@
 #     sudo bash 04_masakari.sh --config-only      # solo globals+inventory+override
 #     sudo bash 04_masakari.sh --verify           # solo verifiche (read-only)
 #     sudo bash 04_masakari.sh --register         # solo segmento+host
+#     sudo bash 04_masakari.sh --inventory-only   # solo [hacluster-remote] (lo chiama il 01)
 #     sudo bash 04_masakari.sh --test-instance    # kill qemu di una VM HA: riavvio automatico
 #     sudo bash 04_masakari.sh --watch [nodo]     # osserva un test di guasto host (manuale)
 #
@@ -56,7 +57,7 @@ RECOVERY_METHOD="${MASAKARI_RECOVERY:-auto}"
 PROTECT_ALL="${MASAKARI_PROTECT_ALL:-yes}"
 TEST_NET_NAME="os-test-net"            # creata dal 03b (test funzionali)
 TEST_FLAVOR="m1.tiny"
-DEPLOY_TAGS="common,haproxy,hacluster,masakari"
+DEPLOY_TAGS="common,haproxy,hacluster,masakari"   # + skyline se attivo: vedi deploy_tags()
 DEPLOY_TIMEOUT=1800
 MASAKARI_API_PORT=15868                 # masakari_api_port di Kolla
 
@@ -74,10 +75,11 @@ while [ $# -gt 0 ]; do
     --config-only)        MODE="config" ;;
     --verify)             MODE="verify" ;;
     --register)           MODE="register" ;;
+    --inventory-only)     MODE="inventory" ;;
     --test-instance)      MODE="test-instance" ;;
     --watch)              MODE="watch"; if [ -n "${2:-}" ] && [ "${2#--}" = "$2" ]; then WATCH_NODE="$2"; shift; fi ;;
     --accept-no-fencing)  ACCEPT_NOFENCE=1 ;;
-    --help|-h)            sed -n '2,45p' "$0"; exit 0 ;;
+    --help|-h)            sed -n '2,46p' "$0"; exit 0 ;;
     *) log_error "Opzione sconosciuta: $1"; exit 1 ;;
   esac
   shift
@@ -275,15 +277,25 @@ ensure_passwords_and_client() {
 }
 
 # ------------------------- 5. deploy ----------------------------------------
+# Skyline elenca nella sua configurazione i servizi attivi al momento del deploy:
+# senza riconfigurarlo, dopo il 04 la dashboard non mostra Masakari (prima era un
+# passo manuale nel README). Il tag si aggiunge solo se Skyline e' attivo.
+deploy_tags() {
+  local t="$DEPLOY_TAGS"
+  ssh_dep "grep -Eq '^enable_skyline: *\"yes\"' /etc/kolla/globals.yml" </dev/null 2>/dev/null && t="${t},skyline"
+  echo "$t"
+}
+
 run_deploy() {
-  log_step "kolla-ansible deploy --tags ${DEPLOY_TAGS}"
+  local tags; tags="$(deploy_tags)"
+  log_step "kolla-ansible deploy --tags ${tags}"
   log_info "Aggiunge hacluster + masakari e ricarica HAProxy (porta ${MASAKARI_API_PORT}). Non tocca gli altri servizi."
   local log_file="/var/log/os-masakari-deploy.log" rc
-  ssh_dep "source ${VENV_PATH}/bin/activate; timeout ${DEPLOY_TIMEOUT} kolla-ansible deploy -i ${INVENTORY} --configdir /etc/kolla --tags ${DEPLOY_TAGS} > ${log_file} 2>&1"
+  ssh_dep "source ${VENV_PATH}/bin/activate; timeout ${DEPLOY_TIMEOUT} kolla-ansible deploy -i ${INVENTORY} --configdir /etc/kolla --tags ${tags} > ${log_file} 2>&1"
   rc=$?
   if [ "$rc" -ne 0 ]; then
     log_warn "primo tentativo fallito (rc=${rc}): riprovo una volta"
-    ssh_dep "source ${VENV_PATH}/bin/activate; timeout ${DEPLOY_TIMEOUT} kolla-ansible deploy -i ${INVENTORY} --configdir /etc/kolla --tags ${DEPLOY_TAGS} > ${log_file}.retry 2>&1"
+    ssh_dep "source ${VENV_PATH}/bin/activate; timeout ${DEPLOY_TIMEOUT} kolla-ansible deploy -i ${INVENTORY} --configdir /etc/kolla --tags ${tags} > ${log_file}.retry 2>&1"
     rc=$?
   fi
   if [ "$rc" -ne 0 ]; then
@@ -574,6 +586,8 @@ main() {
     register)       precheck; register_hosts; exit $? ;;
     test-instance)  test_instance; exit $? ;;
     watch)          watch_host_failure; exit $? ;;
+    inventory)      ssh_dep true 2>/dev/null || { log_error "Nodo di deploy ${DEPLOY_NODE} (${DEPLOY_NODE_IP}) non raggiungibile"; exit 1; }
+                    patch_inventory; exit 0 ;;
   esac
   precheck
   set_globals_flag

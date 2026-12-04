@@ -17,6 +17,7 @@ This package contains everything required to deploy the cloud. Functional tests 
 - [Reset and Redeploy (`05_reset.sh`)](#reset-and-redeploy-05_resetsh--destructive)
 - [Skyline — Dashboard](#skyline--dashboard)
 - [Ceph OSD Encryption (dm-crypt / LUKS)](#ceph-osd-encryption-dm-crypt--luks)
+- [Ceph OSD Memory](#ceph-osd-memory)
 - [Consolidated Fixes in This Release](#consolidated-fixes-in-this-release)
 - [Production Technical Debt (from LLD)](#production-technical-debt-from-lld)
 - [Endorsers & Adopters](#-endorsers--adopters)
@@ -35,6 +36,7 @@ lib_topology.sh        Single source of truth for topology (sourced by all)
 04_masakari.sh         [OPTIONAL] Masakari, Instance HA, Phase A (without fencing)
 06_octavia.sh          [OPTIONAL] Octavia load balancer, OVN provider only (no amphora)
 05_reset.sh            [UTILITY] Reset/redeploy, DESTRUCTIVE (openstack | ceph | all)
+07_ripartenza_cluster.sh [UTILITY] Restart after a full shutdown: clocks, Ceph noout, Galera recovery, API restart
 run_all.sh             "One-shot" wrapper (00..03, + functional tests if package present)
 install.sh             TUI front-end (phase banners) on top of run_all
 ```
@@ -54,6 +56,13 @@ The FUNCTIONAL TESTS package is required, as it includes `lab_create_vms.sh`. Th
 ```bash
 export LAB_MODE=1
 ./install.sh                         # Creates VMs + 00..03 + functional tests with banner
+```
+
+**Lab sizing.** Each lab VM runs control plane, compute and one OSD. Step 02 reserves 16 GB per control node for the host (`LAB_RESERVED_MEM_CONTROL_MB`, 6 GB for compute-only nodes with `LAB_RESERVED_MEM_COMPUTE_MB`) and does not overcommit RAM (`ram_allocation_ratio 1.0`). With 32 GB VMs this leaves about 16 GB per node for test instances. To apply it to a lab that is already deployed:
+
+```bash
+sudo LAB_MODE=1 bash 02_deploy_openstack_3NODE.sh --config-only
+sudo bash -c 'source /opt/kolla-venv/bin/activate; kolla-ansible reconfigure -i /etc/kolla/multinode --configdir /etc/kolla --tags nova'   # on node01
 ```
 
 ---
@@ -305,6 +314,8 @@ Proxies do not carry UDP 123. Options:
 2. A firewall rule allowing UDP 123.
 3. `NTP_LOCAL_MASTER="node01"`: the specified node acts as source (local stratum 10) for the others, and step 02 disables Kolla's NTP precheck (the master appears "unsynchronized" to `timedatectl`). Nodes stay synchronized with each other; the absolute time must be set manually on the master before step 00 (`date -u -s`).
 
+**Clock steps (`makestep`).** On bare metal chrony may step the clock only during its first 3 updates (`makestep 1.0 3`); later corrections are slewed, so Galera and Ceph never see time jump. In the lab (`LAB_MODE=1`) the VMs are suspended when the KVM host goes to standby and wake up hours behind: slewing would take hours of clock skew, so the lab uses `makestep 1.0 -1` (step whenever the offset exceeds 1 s). To apply it to an existing lab: `sudo LAB_MODE=1 bash 00_bootstrap_baremetal_v2.sh --ntp-only`.
+
 ### LACP
 
 The default `lacp-rate` is `slow` (compatible with slow or fast switches). Set `LACP_RATE=fast` in `topology.conf` to change it.
@@ -345,6 +356,10 @@ Kolla assigns control nodes to the Corosync/Pacemaker cluster and compute nodes 
 | 6/9 nodes (isolated control) | Compute nodes (Kolla default) | `restrict_to_remotes = true` (Kolla default) |
 
 Without this override, the 3-node monitor would fail to detect hosts and never register failures. Step 04 creates an inventory backup (`multinode.pre-masakari`).
+
+Step 01 regenerates `/etc/kolla/multinode` from the Kolla template, which puts the computes back into `[hacluster-remote]`. When `globals.yml` already has `enable_masakari: "yes"`, step 01 re-applies the step 04 adjustment by itself (`04_masakari.sh --inventory-only`), and step 02 refuses to deploy if Masakari is on and `[hacluster-remote]` is not empty on a 3-node layout.
+
+Step 04 also redeploys Skyline when it is enabled, so the dashboard shows Masakari without a manual `reconfigure`.
 
 ### What Phase A is NOT
 
@@ -406,6 +421,26 @@ If L7 or TLS termination is needed, the amphora provider requires a dedicated `l
 ## Cluster Shutdown and Startup (MariaDB Galera)
 
 Galera does **not** auto-recover after a full shutdown of all nodes: nodes write `safe_to_bootstrap: 0` and `seqno: -1` if stopped ungracefully. Bootstrapping sequentially after an ungraceful shutdown is the most frequent cause of "OpenStack down after reboot".
+
+### Automated restart (`07_ripartenza_cluster.sh`)
+
+Run it from the deployment machine once all nodes are powered on. It automates the "AFTER startup" steps below:
+
+```bash
+sudo LAB_MODE=1 bash 07_ripartenza_cluster.sh                # Lab: also steps the clocks (host standby)
+sudo LAB_MODE=0 bash 07_ripartenza_cluster.sh                # Bare metal: asks before mariadb-recovery
+sudo LAB_MODE=1 bash 07_ripartenza_cluster.sh --verifica     # Read-only checks
+sudo LAB_MODE=1 bash 07_ripartenza_cluster.sh --riavvia-api  # Restart the APIs even without a recovery
+```
+
+1. Waits until every node answers over SSH (`ATTESA_NODI`, default 600 s): with a node missing, recovery would pick the seqno from part of the cluster.
+2. Clocks: measures the chrony offset; in the lab it forces a step (`chronyc makestep`). On bare metal it only reports.
+3. Ceph: removes `noout` only if every OSD is up and in.
+4. Galera: if the control nodes are not all `Synced` with the right `wsrep_cluster_size`, waits `ATTESA_GALERA` (default 180 s), prints `grastate.dat` for each node and runs `kolla-ansible mariadb-recovery`, then waits for `Synced` (`ATTESA_SYNC`, default 900 s). On bare metal it asks for confirmation (`--yes` skips it).
+5. After a recovery (or with `--riavvia-api`) restarts the API containers that hold DB connections, one node at a time.
+6. Checks RabbitMQ membership, compute services, network agents, unhealthy or restarting containers and Ceph health. Exit code 0 only when everything is fine.
+
+The manual procedure stays below for reference.
 
 ### BEFORE shutdown (graceful)
 
@@ -510,7 +545,7 @@ kolla-ansible deploy -i /etc/kolla/multinode --configdir /etc/kolla --tags commo
 curl -s -o /dev/null -w '%{http_code}\n' http://<VIP>:9999/        # Expected: 200
 ```
 
-**With Masakari:** Skyline configuration lists the services active during deployment. If step 04 runs afterwards, trigger:
+**With Masakari or Octavia:** Skyline configuration lists the services active during deployment. Steps 04 and 06 include the `skyline` tag in their deploy when Skyline is enabled. On clusters where step 04 ran before this change:
 
 ```bash
 kolla-ansible reconfigure -i /etc/kolla/multinode --configdir /etc/kolla --tags skyline
@@ -538,6 +573,17 @@ sudo OSD_ENCRYPT=no bash 01b_setup_ceph_3NODE.sh
 - **Existing OSDs are not converted.** Unencrypted clusters require sequential recreation: `ceph osd out <id>`, wait for `HEALTH_OK`, `ceph orch osd rm <id> --zap`, then re-run step 01b (or the specs) to recreate them encrypted. In single-OSD lab footprints it is simpler to reset with `05_reset.sh --level ceph` and re-run 01b.
 - **Scope:** does not replace Cinder volume encryption (Barbican + LUKS volume types), which operates at a separate tenant tier.
 
+## Ceph OSD Memory
+
+Step 01b sets a **fixed** `osd_memory_target` (`OSD_MEMORY_TARGET_MB`, default 4096) and turns `osd_memory_target_autotune` off. With autotune, cephadm gives the OSDs 70% of the node RAM (`autotune_memory_target_ratio 0.7`, meant for storage-only nodes) without counting the Kolla containers: on hyperconverged nodes the OSDs can grow into the RAM that Nova considers free. The fixed value matches the Nova reservation of step 02 (4 GB per OSD).
+
+```bash
+sudo LAB_MODE=1 bash 01b_setup_ceph_3NODE.sh --osd-memory                         # Existing cluster: only this setting
+sudo LAB_MODE=0 OSD_MEMORY_TARGET_MB=6144 bash 01b_setup_ceph_3NODE.sh --osd-memory # Different value
+```
+
+It also removes the per-host values cephadm already wrote (`osd/host:<node>`), which would otherwise win over the global one. Running OSDs pick up the new target without a restart.
+
 ---
 
 ## Consolidated Fixes in This Release
@@ -545,7 +591,7 @@ sudo OSD_ENCRYPT=no bash 01b_setup_ceph_3NODE.sh
 - **Lib:** centralized 3/6/9-node topologies, `LAB_MODE`, `BOND_PARAMS`, `topo_derive`.
 - **00:** lab active-backup bonding, softened LACP gates, topology-driven `/etc/hosts`. Jumbo frame failures counted in gate rules (3 retries); clock-skew compensation; `NTP_LOCAL_MASTER`.
 - **01:** pings routed to the `baremetal` group (excludes localhost), topology-based counting. Migrated deprecated `ansible-collection-kolla` stable branches to `unmaintained/<rel>`.
-- **01b:** encrypted OSDs (`encrypted: true` spec + dm-crypt verification); disk iteration via fd 3 (prevents SSH from skipping disks); Ceph image pinned to the host version (avoids "Malformed input" keyring errors); `-i` SSH key injection in `add_hosts`; lab OSD caps; `osd_memory_target_autotune`.
+- **01b:** encrypted OSDs (`encrypted: true` spec + dm-crypt verification); disk iteration via fd 3 (prevents SSH from skipping disks); Ceph image pinned to the host version (avoids "Malformed input" keyring errors); `-i` SSH key injection in `add_hosts`; lab OSD caps; fixed `osd_memory_target` (autotune off, see [Ceph OSD Memory](#ceph-osd-memory)).
 - **02:**
   - Cinder coordinator (`redis | valkey | etcd`) + `cinder_cluster_name` (active-active HA).
   - Nova reservation clamped to actual RAM (prevents `NoValidHost` errors).
@@ -558,6 +604,7 @@ sudo OSD_ENCRYPT=no bash 01b_setup_ceph_3NODE.sh
 - **Proxy:** revised `configura_proxy.sh`, step 00 proxy egress checks (3 retries), step 01 Docker drop-ins, topology-derived `NO_PROXY`.
 - **Network diagnostics:** added `verifica_rete_nodi.sh` (ping, MTU, ports, physical bond state).
 - **Lab specs:** short hostnames (non-FQDN), 40 GB boot disks, 6-octet MAC addresses, `host-passthrough` virtualization.
+- **2026-12-04 (lab stability, see CHANGELOG):** lab Nova reservation 16 GB per control node and no RAM overcommit; fixed `osd_memory_target`; lab chrony `makestep 1.0 -1`; new `07_ripartenza_cluster.sh`; step 01 keeps the Masakari inventory; step 04 redeploys Skyline.
 
 ---
 

@@ -39,6 +39,9 @@ secret_ok() { [ "${#1}" -ge 8 ] && case "$1" in *[\'\"\\\$\`\ ]*) return 1 ;; es
 if [ "$DEMO_PASS" != "demo" ] && ! secret_ok "$DEMO_PASS"; then
   echo "ERRORE: DEMO_PASS non valida (almeno 8 caratteri, senza apici, virgolette, backslash, \$, backtick, spazi). Controlla ${SECRETS_CONF}." >&2; exit 1
 fi
+# Sul ferro il default da laboratorio non blocca (comportamento invariato) ma va segnalato.
+[ "${LAB_MODE:-0}" != 1 ] && [ "$DEMO_PASS" = "demo" ] \
+  && echo "[WARN]  DEMO_PASS e' il default da laboratorio ('demo'): impostala in ${SECRETS_CONF}" >&2
 ## DAVE
 
 ## DAVE

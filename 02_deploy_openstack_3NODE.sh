@@ -101,9 +101,17 @@ COORD_BACKEND="redis"     # redis | valkey | etcd
 # altrimenti qemu emulato (lento). NON piu' assunto: si verifica. Sul ferro: kvm.
 if [ "${LAB_MODE:-0}" = 1 ]; then
   NOVA_VIRT_TYPE="qemu"          # solo FALLBACK: detect_virt_type() lo alza a kvm se possibile
-  RESERVED_MEM_CONTROL_MB=2048; RESERVED_MEM_COMPUTE_MB=1024
-  RESERVED_CPUS_CONTROL=1;      RESERVED_CPUS_COMPUTE=1
-  RAM_ALLOCATION_RATIO="1.5"    # un po' di overcommit per far stare le VM di test
+  ## DAVE
+  # Budget RAM di una VM di lab da 32 GB che fa control+compute+storage:
+  #   OS+Docker ~2 | 1 OSD 4 (osd_memory_target del 01b) | MON+MGR ~2 |
+  #   control plane Kolla ~8 (+ hacluster/Masakari e Octavia se attivi) => ~16 GB.
+  # Prima erano 2 GB con ratio 1.5: Nova credeva di poter mettere ~45 GB di VM su 32 GB
+  # reali e l'OOM killer colpiva container e OSD. Sovrascrivibili da ambiente.
+  RESERVED_MEM_CONTROL_MB="${LAB_RESERVED_MEM_CONTROL_MB:-16384}"
+  RESERVED_MEM_COMPUTE_MB="${LAB_RESERVED_MEM_COMPUTE_MB:-6144}"
+  RESERVED_CPUS_CONTROL=2;      RESERVED_CPUS_COMPUTE=1
+  RAM_ALLOCATION_RATIO="1.0"    # niente overcommit RAM neanche in lab (OOM = OSD o Galera uccisi)
+  ## DAVE
 else
   NOVA_VIRT_TYPE="kvm"
 fi
@@ -167,6 +175,22 @@ precheck() {
            test -f /etc/kolla/config/nova/ceph.client.nova.keyring" \
     || { log_error "keyring Ceph mancanti in /etc/kolla/config: rilancia il 01b."; exit 1; }
   log_ok "keyring Ceph presenti"
+  ## DAVE
+  # Masakari gia' attivo (il 02 conserva enable_masakari) con nodi control=compute:
+  # [hacluster-remote] deve essere vuoto, altrimenti il deploy mette pacemaker_remote
+  # sugli stessi nodi che sono membri pieni di Corosync. Succede se l'inventory e'
+  # stato rigenerato (01 di una versione precedente, copia a mano dal template).
+  local n overlap=0
+  for n in "${CONTROL_NODES[@]}"; do _in_list "$n" "${COMPUTE_NODES[@]}" && overlap=1; done
+  if [ "$overlap" = 1 ] && ssh_dep "grep -Eq '^enable_masakari: *\"yes\"' /etc/kolla/globals.yml" </dev/null 2>/dev/null; then
+    if ssh_dep "awk '/^\[hacluster-remote:children\]/{f=1;next} /^\[/{f=0} f&&NF&&!/^#/' ${INVENTORY}" 2>/dev/null | grep -q .; then
+      log_error "Masakari attivo ma [hacluster-remote:children] non e' vuoto in ${INVENTORY}."
+      log_error "  Con nodi control=compute va svuotato:  sudo LAB_MODE=${LAB_MODE:-0} bash 04_masakari.sh --inventory-only"
+      exit 1
+    fi
+    log_ok "inventory coerente con Masakari ([hacluster-remote] vuoto)"
+  fi
+  ## DAVE
 }
 
 # ------------------------- 1. globals.yml -----------------------------------

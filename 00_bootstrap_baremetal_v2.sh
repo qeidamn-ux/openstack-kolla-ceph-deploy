@@ -70,8 +70,9 @@ declare -A TEMP_IPS=()
 ## consegnate dal team di installazione): nessun IP temporaneo, TEMP_IPS resta vuoto.
 ## DAVE
 
-SSH_USER="ubuntu"                  # utente con sudo creato dall'installer
-SSH_PASS="ChangeMe!"               # password temporanea (usata SOLO in fase 2)
+SSH_USER="${SSH_USER:-ubuntu}"     # utente con sudo creato dall'installer (anche da ambiente)
+SSH_PASS="${SSH_PASS:-ChangeMe!}"  # password temporanea (usata SOLO in fase 2; anche da ambiente:
+                                   # sudo SSH_PASS='...' LAB_MODE=0 bash 00_..., senza scriverla nel file)
 
 # --- membri dei bond: COMPILA DOPO --discover ---
 # Default validi per TUTTI i nodi (stesso modello/slot => nomi in genere identici).
@@ -626,6 +627,15 @@ phase_ntp() {
     log_info "NTP: ${NTP_LOCAL_MASTER} fa da sorgente locale (local stratum 10) per gli altri nodi"
   fi
   ## DAVE
+  ## DAVE
+  # makestep: sul ferro il salto del clock e' ammesso solo nelle prime 3 correzioni (dopo
+  # si corregge lentamente, senza salti che disturberebbero Galera e Ceph). Nel lab le VM
+  # vengono sospese con lo standby dell'host e al risveglio sono indietro di ore: con
+  # "makestep 1.0 3" chrony recupererebbe a ~0,08 s/s (ore di clock skew per Ceph/Galera).
+  # In lab il salto e' ammesso SEMPRE (-1).
+  local makestep_line="makestep 1.0 3"
+  [ "${LAB_MODE:-0}" = 1 ] && makestep_line="makestep 1.0 -1"
+  ## DAVE
   local servers_conf=""
   for s in "${NTP_SERVERS[@]}"; do
     # iburst: converge in secondi invece che minuti. Utile al primo avvio.
@@ -700,10 +710,10 @@ mkdir -p /etc/chrony/conf.d
 cat > /etc/chrony/conf.d/00-ntp.conf <<'CH'
 # Server NTP del progetto — gestito da 00_bootstrap_baremetal.sh
 ${node_conf}
-# Consenti uno step (salto) del clock nelle prime 3 correzioni se lo scarto e'
-# oltre 1s: al primo boot il ferro puo' partire molto sfasato, e una correzione
-# lenta (slew) impiegherebbe ore, bloccando il bootstrap dei MON Ceph.
-makestep 1.0 3
+# Salto del clock se lo scarto e' oltre 1s: al primo boot il ferro puo' partire
+# molto sfasato, e una correzione lenta (slew) impiegherebbe ore, bloccando il
+# bootstrap dei MON Ceph. Ferro: solo prime 3 correzioni. Lab: sempre (standby host).
+${makestep_line}
 # Registra la deriva dell'RTC: dopo un reboot riparte gia' vicino.
 rtcsync
 CH

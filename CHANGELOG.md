@@ -412,3 +412,52 @@ caso sbagliava in due punti.
 - La separazione in due pacchetti: il `03` ridotto e il `03b` sono verificati solo offline (sintassi,
   funzioni e variabili coerenti con l'originale, rilevamento del pacchetto test); `run_all.sh`/`install.sh`
   con i due pacchetti non sono stati eseguiti su un lab vero.
+
+## v1.7 — aggiornamento 2026-12-04 (stabilita' del lab, Masakari/Octavia in lab)
+
+Correzioni nate dal lab del 4 dicembre: OOM durante il collaudo, clock skew dopo lo standby dell'host,
+Galera che non riparte dopo lo spegnimento dei tre nodi. Preparano l'aggiunta di Masakari e Octavia al lab.
+
+### Aggiunto
+- `07_ripartenza_cluster.sh`: ripartenza dopo lo spegnimento di tutti i nodi. Attende i nodi in SSH, misura
+  gli orologi (in lab forza `chronyc makestep`), toglie `noout` se tutti gli OSD sono up/in, controlla Galera
+  (`Synced` e `wsrep_cluster_size` su tutti i control) e, se non si riprende da sola entro `ATTESA_GALERA`,
+  lancia `kolla-ansible mariadb-recovery`; poi riavvia a rotazione le API con connessioni al DB e verifica
+  RabbitMQ, servizi compute, agent di rete, container e Ceph. `--verifica` non cambia nulla; sul ferro chiede
+  conferma prima del recupero (`--yes` per saltarla).
+- `01b --osd-memory`: applica solo la memoria OSD su un cluster gia' attivo.
+- `04 --inventory-only`: applica solo la correzione di `[hacluster-remote]` (la usa il 01).
+
+### Corretto
+- `02` (solo `LAB_MODE=1`): reservation Nova 16 GB per i nodi control (6 GB per i compute puri), 2 CPU, e
+  `ram_allocation_ratio` 1.0 invece di 2 GB e 1.5. Prima Nova credeva di poter mettere circa 45 GB di VM su
+  VM da 32 GB che ospitano anche control plane e Ceph: l'OOM killer colpiva RabbitMQ e gli OSD. Valori
+  sovrascrivibili con `LAB_RESERVED_MEM_CONTROL_MB` / `LAB_RESERVED_MEM_COMPUTE_MB`. Sul ferro invariato.
+- `01b`: `osd_memory_target` fisso (`OSD_MEMORY_TARGET_MB`, default 4096) con autotune spento, e rimozione dei
+  valori per host gia' scritti da cephadm. L'autotune dava agli OSD il 70% della RAM del nodo senza contare i
+  container Kolla (in lab circa 20 GB per un solo OSD). **Cambia anche il ferro**: 4 GB per OSD, come gia'
+  previsto dalla reservation Nova del 02 (7 x 4 GB).
+- `00` (solo `LAB_MODE=1`): chrony con `makestep 1.0 -1` (salto sempre ammesso) invece di `1.0 3`: dopo lo
+  standby dell'host le VM erano indietro di ore e chrony recuperava lentamente. Sul ferro invariato.
+- `01`: se `enable_masakari` e' gia' `yes`, dopo aver rigenerato l'inventory dal template riapplica la
+  correzione del 04 (`[hacluster-remote]` vuoto con nodi control=compute). Prima un rilancio del 01 seguito
+  dal 02 metteva pacemaker_remote sugli stessi nodi membri di Corosync.
+- `02`: precheck che si ferma se Masakari e' attivo, i nodi sono iperconvergenti e `[hacluster-remote]` non e'
+  vuoto, indicando il comando di correzione.
+- `04`: il deploy include il tag `skyline` quando Skyline e' attivo (come gia' il 06), cosi' la dashboard
+  mostra Masakari senza `reconfigure` a mano.
+- `00`: `SSH_USER` e `SSH_PASS` si possono passare da ambiente (default invariati).
+- `01b` e `03`: avviso sul ferro se la password della dashboard Ceph o dell'utente demo e' ancora quella di
+  laboratorio (non blocca: comportamento invariato).
+- `CHECKSUMS.sha256` rigenerato (il README non corrispondeva piu').
+
+### Non cambiato (valutato)
+- `StrictHostKeyChecking=no` resta: le chiavi host cambiano a ogni reinstallazione/reset dei nodi e la catena
+  non ha un passo che distribuisca i known_hosts. Andrebbe aggiunto al 00 (raccolta delle chiavi dopo il
+  cutover) prima di attivare il controllo.
+
+### Non provato
+- Tutto verificato solo offline: `bash -n`, shellcheck, `test_render.sh` del pacchetto test (189 PASS, 0 FAIL)
+  e `07_ripartenza_cluster.sh` con ssh simulato (cluster sano, Galera giu' in lab, Galera giu' sul ferro con
+  conferma negata, `--verifica`). Da provare sul lab: `07` dopo uno spegnimento vero, `01b --osd-memory`,
+  `00 --ntp-only` con il nuovo makestep, reservation applicata con `reconfigure --tags nova`.

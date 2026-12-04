@@ -459,7 +459,7 @@ echo "__OSDMEM_OK__ $(ceph config get osd osd_memory_target)"
 ENDSSH
 )"
   if echo "$out" | grep -q "__OSDMEM_OK__"; then
-    log_ok "osd_memory_target: $(echo "$out" | awk '/__OSDMEM_OK__/{print $2}') byte"
+    log_info "[OK] osd_memory_target: $(echo "$out" | awk '/__OSDMEM_OK__/{print $2}') byte"
   else
     log_error "impostazione memoria OSD fallita:"; echo "$out" | sed 's/^/    | /'; exit 1
   fi

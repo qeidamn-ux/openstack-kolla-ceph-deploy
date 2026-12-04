@@ -450,6 +450,8 @@ Galera che non riparte dopo lo spegnimento dei tre nodi. Preparano l'aggiunta di
 - `01b` e `03`: avviso sul ferro se la password della dashboard Ceph o dell'utente demo e' ancora quella di
   laboratorio (non blocca: comportamento invariato).
 - `CHECKSUMS.sha256` rigenerato (il README non corrispondeva piu').
+- `01b --osd-memory`: il messaggio finale usava `log_ok`, che nel 01b non esiste ("log_ok: command not found"
+  dopo aver gia' applicato l'impostazione). Ora usa `log_info "[OK] ..."` come il resto dello script.
 
 ### Non cambiato (valutato)
 - `StrictHostKeyChecking=no` resta: le chiavi host cambiano a ogni reinstallazione/reset dei nodi e la catena

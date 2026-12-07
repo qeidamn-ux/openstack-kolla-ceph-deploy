@@ -548,3 +548,18 @@ Galera che non riparte dopo lo spegnimento dei tre nodi. Preparano l'aggiunta di
 - Il drop-in e' verificato offline (contenuto e percorso con ssh simulato). Sui nodi gia' installati si applica
   rilanciando solo quella parte del `01b` o scrivendo il file a mano, poi `systemctl daemon-reload`; da provare
   in lab con `systemctl restart docker` e `ceph -s` dopo un minuto.
+
+## v1.7 — aggiornamento 2026-12-07 (drop-in Ceph e riavvio di Docker)
+
+### Corretto
+- `01b`: il drop-in `/etc/systemd/system/ceph-<fsid>@.service.d/10-docker.conf` non ha piu' `After=`/`PartOf=docker.service`;
+  restano `Restart=always`, `RestartSec=10` e `StartLimitIntervalSec=0`. Con `PartOf` e il `KillMode=none` delle unita'
+  cephadm, un riavvio di Docker lasciava orfani i vecchi container Ceph: il 7/12 in lab (collaudo CEPH-12) un ceph-mon
+  orfano teneva il lock di `store.db` e il nuovo mon di node02 falliva ogni 10 s, fuori dal quorum.
+  Il file ha lo stesso nome: rilanciare la fase dei target del `01b`, o riscriverlo a mano e fare `systemctl daemon-reload`,
+  corregge i nodi gia' installati.
+
+### Non provato
+- Da verificare in lab: `systemctl restart docker` su un nodo, poi entro qualche minuto `ceph -s` con 3 mon nel quorum e
+  `ps -ef | grep [d]ocker-init` con soli processi dei container visibili in `docker ps`.
+

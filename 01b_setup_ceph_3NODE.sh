@@ -824,12 +824,15 @@ enable_ceph_at_boot() {
   # Enable al boot non basta per un riavvio di Docker a sistema acceso (bootstrap-servers del 02, aggiornamenti
   # del pacchetto docker): i container Ceph muoiono e, superato il limite di riavvii di systemd, le unita'
   # restano ferme. In produzione il 2 dicembre i daemon Ceph di node02 non sono ripartiti dopo un riavvio di
-  # Docker. Drop-in sul template delle unita' cephadm: si fermano e ripartono insieme a Docker, senza limite.
+  # Docker. Drop-in sul template delle unita' cephadm: nessun limite di riavvii, si riprova ogni 10 s finche'
+  # Docker non e' di nuovo su (unit.run di cephadm rimuove il vecchio container prima di avviarne uno nuovo).
+  # FIX (blocco 20): la prima versione aveva anche PartOf=docker.service. Con il KillMode=none delle unita'
+  # cephadm, systemd fermava Ceph mentre Docker si spegneva e i vecchi container restavano orfani: il 7/12
+  # in lab un ceph-mon orfano teneva il lock di store.db e il nuovo mon falliva ogni 10 s (CEPH-12).
+  # Il drop-in viene riscritto con lo stesso nome, quindi rilanciare questa fase corregge i nodi esistenti.
   for n in "${ALL_NODES[@]}"; do
     node_exec "${MGMT_IPS[$n]}" "mkdir -p /etc/systemd/system/ceph-${fsid}@.service.d && cat > /etc/systemd/system/ceph-${fsid}@.service.d/10-docker.conf <<'DROPIN'
 [Unit]
-After=docker.service
-PartOf=docker.service
 StartLimitIntervalSec=0
 
 [Service]
@@ -837,7 +840,7 @@ Restart=always
 RestartSec=10
 DROPIN
 systemctl daemon-reload" \
-      && log_info "  $n: drop-in ceph-${fsid}@.service.d/10-docker.conf (ripartenza con Docker)" \
+      && log_info "  $n: drop-in ceph-${fsid}@.service.d/10-docker.conf (ripartenza dopo il riavvio di Docker)" \
       || log_warn "  $n: drop-in Ceph non scritto (verifica a mano)"
   done
 }

@@ -563,3 +563,39 @@ Galera che non riparte dopo lo spegnimento dei tre nodi. Preparano l'aggiunta di
 - Da verificare in lab: `systemctl restart docker` su un nodo, poi entro qualche minuto `ceph -s` con 3 mon nel quorum e
   `ps -ef | grep [d]ocker-init` con soli processi dei container visibili in `docker ps`.
 
+
+## v1.7 — aggiornamento 2026-12-07 (blocco 22: riavvio sicuro di Docker sui nodi Ceph)
+
+### Corretto
+- Il drop-in del blocco 20 NON risolve: in lab il 7/12 `systemctl restart docker` su node03 e poi su node01 ha
+  lasciato di nuovo processi Ceph orfani e il cluster ha perso il quorum. La causa non e' il drop-in: le unita'
+  cephadm hanno `KillMode=none` e lanciano `docker run --rm`, quindi un riavvio di Docker con Ceph acceso lascia
+  vivi i vecchi processi Ceph fuori dal controllo di Docker (docker-init sotto containerd-shim, non visibili in
+  `docker ps`). Un ceph-mon orfano tiene il lock di `store.db` e il mon nuovo non parte.
+- Nuovo `riavvia_docker_ceph.sh`, installato dal `01b` su ogni nodo come `/usr/local/sbin/riavvia-docker-ceph`.
+  Si lancia sul nodo, un nodo alla volta: controlla che non ci siano orfani e che tutti i mon siano nel quorum
+  (letto dal mon locale; altrimenti esce con 2 senza toccare nulla, `--forza` salta solo il quorum), ferma
+  `ceph-<fsid>.target` con Docker acceso, verifica che non resti nessun processo Ceph (altrimenti NON riavvia
+  Docker), riavvia Docker, riavvia il target e aspetta container, assenza di orfani e quorum completo.
+  `--verifica` fa solo i controlli.
+- `01b`: toglie il drop-in `/etc/systemd/system/ceph-<fsid>@.service.d/10-docker.conf` (le unita' tornano come le
+  genera cephadm) e installa `riavvia-docker-ceph`.
+- `02`: prima di `bootstrap-servers` (che puo' riavviare Docker) ferma `ceph-<fsid>.target` su tutti i nodi e
+  controlla che non restino processi Ceph; con orfani gia' presenti o processi residui si ferma senza lanciare
+  `bootstrap-servers`. `ensure_ceph_running` riaccende il target e, dopo HEALTH_OK/WARN, controlla che non ci
+  siano orfani. Nota: rilanciare il `02` su un cluster in servizio ferma lo storage per qualche minuto.
+- `configura_proxy.sh`: su un nodo Ceph riavvia Docker con `riavvia-docker-ceph`; se non e' installato NON
+  riavvia Docker (avviso: il proxy del daemon Docker vale dal prossimo riavvio sicuro).
+
+### Regola operativa (anche in produzione)
+- Mai `systemctl restart docker` (ne' aggiornamenti del pacchetto docker che lo riavviano) su un nodo Ceph con
+  Ceph acceso. Usare `riavvia-docker-ceph`, un nodo alla volta, aspettando `ceph -s` HEALTH_OK prima del nodo
+  successivo. Su nodi gia' installati senza rilanciare il `01b`:
+  `scp riavvia_docker_ceph.sh nodeXX:/usr/local/sbin/riavvia-docker-ceph` e `chmod 755`; se presente, togliere
+  il drop-in `10-docker.conf` e fare `systemctl daemon-reload`.
+
+### Non provato
+- Verificato offline (sintassi; procedura con docker/systemctl simulati: caso riuscito, `--verifica`, orfani
+  gia' presenti, quorum incompleto; script remoti del `02` generati e controllati con `bash -n`).
+  Da provare in lab su tutti e 3 i nodi, uno alla volta, prima della produzione: `riavvia-docker-ceph --verifica`,
+  poi `riavvia-docker-ceph`, poi collaudo CEPH-12.

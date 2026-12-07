@@ -811,7 +811,7 @@ ENDSSH
 #    non sono enabled, i daemon cephadm (systemd) restano spenti dopo il riavvio.
 # -----------------------------------------------------------------------------
 enable_ceph_at_boot() {
-  log_step "Abilito i target Ceph al boot (resistono al riavvio Docker del 02)"
+  log_step "Abilito i target Ceph al boot e installo il riavvio sicuro di Docker"
   local fsid; fsid="$(ssh_ceph "ceph fsid" 2>/dev/null | tr -d '[:space:]')"
   [ -z "$fsid" ] && { log_warn "fsid non leggibile, salto (abilita a mano se serve)"; return 0; }
   log_info "  fsid: ${fsid}"
@@ -821,27 +821,25 @@ enable_ceph_at_boot() {
       && log_info "  $n: target Ceph abilitati al boot" \
       || log_warn "  $n: enable non riuscito (verifica a mano)"
   done
-  # Enable al boot non basta per un riavvio di Docker a sistema acceso (bootstrap-servers del 02, aggiornamenti
-  # del pacchetto docker): i container Ceph muoiono e, superato il limite di riavvii di systemd, le unita'
-  # restano ferme. In produzione il 2 dicembre i daemon Ceph di node02 non sono ripartiti dopo un riavvio di
-  # Docker. Drop-in sul template delle unita' cephadm: nessun limite di riavvii, si riprova ogni 10 s finche'
-  # Docker non e' di nuovo su (unit.run di cephadm rimuove il vecchio container prima di avviarne uno nuovo).
-  # FIX (blocco 20): la prima versione aveva anche PartOf=docker.service. Con il KillMode=none delle unita'
-  # cephadm, systemd fermava Ceph mentre Docker si spegneva e i vecchi container restavano orfani: il 7/12
-  # in lab un ceph-mon orfano teneva il lock di store.db e il nuovo mon falliva ogni 10 s (CEPH-12).
-  # Il drop-in viene riscritto con lo stesso nome, quindi rilanciare questa fase corregge i nodi esistenti.
+  # Riavvio di Docker a sistema acceso (bootstrap-servers del 02, configura_proxy.sh, aggiornamenti di docker):
+  # le unita' cephadm hanno KillMode=none e "docker run --rm", quindi "systemctl restart docker" con Ceph acceso
+  # lascia vivi i vecchi processi Ceph fuori dal controllo di Docker. Un ceph-mon orfano tiene il lock di
+  # store.db e il mon nuovo non parte: il 7/12 in lab il quorum e' stato perso (CEPH-12).
+  # FIX (blocco 22): nessun drop-in sulle unita' Ceph puo' evitarlo (il blocco 18 con PartOf e il blocco 20
+  # con solo Restart=always lasciavano comunque orfani). Si toglie il drop-in 10-docker.conf (le unita' tornano
+  # come le genera cephadm) e si installa /usr/local/sbin/riavvia-docker-ceph: ferma ceph-<fsid>.target con
+  # Docker acceso, controlla che non resti nessun processo Ceph, riavvia Docker e riavvia Ceph.
+  # Va usato al posto di "systemctl restart docker" su ogni nodo Ceph, un nodo alla volta.
+  local helper; helper="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/riavvia_docker_ceph.sh"
+  [ -r "$helper" ] || { log_warn "riavvia_docker_ceph.sh non trovato accanto al 01b: procedura sicura non installata"; helper=""; }
   for n in "${ALL_NODES[@]}"; do
-    node_exec "${MGMT_IPS[$n]}" "mkdir -p /etc/systemd/system/ceph-${fsid}@.service.d && cat > /etc/systemd/system/ceph-${fsid}@.service.d/10-docker.conf <<'DROPIN'
-[Unit]
-StartLimitIntervalSec=0
-
-[Service]
-Restart=always
-RestartSec=10
-DROPIN
-systemctl daemon-reload" \
-      && log_info "  $n: drop-in ceph-${fsid}@.service.d/10-docker.conf (ripartenza dopo il riavvio di Docker)" \
-      || log_warn "  $n: drop-in Ceph non scritto (verifica a mano)"
+    node_exec "${MGMT_IPS[$n]}" "rm -f /etc/systemd/system/ceph-${fsid}@.service.d/10-docker.conf; \
+rmdir /etc/systemd/system/ceph-${fsid}@.service.d 2>/dev/null; systemctl daemon-reload" \
+      || log_warn "  $n: rimozione del drop-in 10-docker.conf non riuscita (verifica a mano)"
+    [ -n "$helper" ] || continue
+    node_exec "${MGMT_IPS[$n]}" "cat > /usr/local/sbin/riavvia-docker-ceph && chmod 755 /usr/local/sbin/riavvia-docker-ceph" < "$helper" \
+      && log_info "  $n: /usr/local/sbin/riavvia-docker-ceph installato (usarlo al posto di 'systemctl restart docker')" \
+      || log_warn "  $n: riavvia-docker-ceph non installato (verifica a mano)"
   done
 }
 
@@ -886,8 +884,10 @@ ENDSSH
   (comporta rebalance: normale, si fa a caldo).
 
   PROSSIMO PASSO: 02_deploy_openstack_3NODE.sh
-  I target Ceph sono ABILITATI al boot: sopravvivono al riavvio Docker che
-  'bootstrap-servers' fa nel 02. Dopo il 02, ricontrolla comunque 'ceph -s'.
+  I target Ceph sono ABILITATI al boot. Il 02 ferma Ceph prima di 'bootstrap-servers'
+  (che puo' riavviare Docker) e lo riaccende dopo. Dopo il 02, ricontrolla 'ceph -s'.
+  NON usare 'systemctl restart docker' sui nodi Ceph: usare 'riavvia-docker-ceph'
+  (un nodo alla volta), altrimenti restano processi Ceph orfani e si perde il quorum.
 EOF
 }
 

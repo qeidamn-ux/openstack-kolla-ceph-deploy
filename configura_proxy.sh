@@ -109,7 +109,12 @@ cat > /etc/systemd/system/docker.service.d/http-proxy.conf <<'DOCKB'
 $(docker_block)
 DOCKB
 systemctl daemon-reload
-if systemctl is-active --quiet docker; then systemctl restart docker; fi
+# FIX (blocco 22): su un nodo Ceph "systemctl restart docker" lascia processi Ceph orfani (mon fuori quorum).
+# Li' si usa riavvia-docker-ceph (installato dal 01b), che ferma prima Ceph; senza, Docker non viene riavviato.
+if [ -x /usr/local/sbin/riavvia-docker-ceph ]; then /usr/local/sbin/riavvia-docker-ceph
+elif ls /var/lib/ceph 2>/dev/null | grep -qE '^[0-9a-f-]{36}\$'; then
+  echo "  [WARN] \$(hostname): nodo Ceph senza riavvia-docker-ceph: Docker NON riavviato, il proxy di Docker vale dal prossimo riavvio sicuro"
+elif systemctl is-active --quiet docker; then systemctl restart docker; fi
 EOF
   then echo "  [OK] $n: proxy e NO_PROXY configurati"
   else echo "  [FAIL] $n: configurazione fallita"; fail=1; fi

@@ -18,8 +18,8 @@
 #     2. genera gli override: reservation Nova PER RUOLO + path_mtu ml2
 #     3. kolla-genpwd (password)
 #     4. prechecks
-#     5. bootstrap-servers
-#     6. ensure_ceph_running  <-- CRITICO: bootstrap-servers riavvia Docker
+#     5. bootstrap-servers   (prima ferma ceph-<fsid>.target sui nodi: puo' riavviare Docker)
+#     6. ensure_ceph_running  <-- CRITICO: riaccende Ceph e controlla che non ci siano orfani
 #     7. pull immagini
 #     8. deploy (con retry e pulizia container falliti)
 #     9. verifica servizi + Ceph
@@ -688,6 +688,43 @@ run_prechecks() {
 }
 
 # ------------------------- 5. Bootstrap servers -----------------------------
+# FIX (blocco 22): 'bootstrap-servers' puo' riavviare Docker. Le unita' cephadm (KillMode=none, "docker run --rm")
+# non sopravvivono pulite a un riavvio di Docker: i vecchi processi Ceph restano vivi fuori da Docker (orfani) e
+# un ceph-mon orfano tiene il lock di store.db (lab 10:53 e 7/12: mon fuori dal quorum). Prima di bootstrap-servers
+# si ferma quindi ceph-<fsid>.target su tutti i nodi, con Docker acceso; ensure_ceph_running lo riaccende.
+# Durante bootstrap-servers Ceph e' fermo su tutto il cluster: al primo deploy non ha client. Rilanciare il 02
+# su un cluster in servizio ferma lo storage delle VM per qualche minuto.
+# Elenco dei processi docker-init Ceph il cui container non e' tra quelli vivi di Docker (uno per riga).
+CEPH_ORFANI='live=$(docker ps -q --no-trunc 2>/dev/null); for p in $(pgrep -f "[d]ocker-init -- /usr/bin/ceph-"); do s=$(ps -o ppid= -p $p | tr -d " "); id=$(tr "\0" " " </proc/$s/cmdline 2>/dev/null | grep -o -- "-id [0-9a-f]*" | cut -d" " -f2); { [ -n "$id" ] && grep -q "$id" <<<"$live"; } || echo "ORFANO pid=$p $(ps -o lstart= -p $p) $(ps -o args= -p $p | cut -c1-80)"; done'
+CEPH_FSID_NODO='F=$(ls /var/lib/ceph 2>/dev/null | grep -E "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" | head -n1)'
+stop_ceph_before_bootstrap() {
+  log_step "Arresto di Ceph sui nodi prima di bootstrap-servers (evita processi Ceph orfani)"
+  local n out rc
+  for n in "${ALL_NODES[@]}"; do
+    out="$(ssh_node "$(mgmt_ip "$n")" bash <<ENDSSH 2>&1
+${CEPH_FSID_NODO}
+[ -z "\$F" ] && { echo "nessun cluster cephadm"; exit 0; }
+o=\$( ${CEPH_ORFANI} )
+[ -n "\$o" ] && { echo "\$o"; exit 3; }
+timeout 300 systemctl stop "ceph-\$F.target"
+for i in \$(seq 1 60); do
+  [ "\$(docker ps -q --filter name=ceph-\$F | wc -l)" = 0 ] && [ "\$(pgrep -fc '[d]ocker-init -- /usr/bin/ceph-')" = 0 ] && { echo "ceph-\$F.target fermo"; exit 0; }
+  sleep 5
+done
+docker ps --filter name=ceph-\$F --format '{{.Names}} {{.Status}}'; pgrep -fa '[d]ocker-init -- /usr/bin/ceph-' | cut -c1-120
+exit 4
+ENDSSH
+)"; rc=$?
+    case $rc in
+      0) log_info "  ${n}: ${out##*$'\n'}" ;;
+      3) log_error "  ${n}: processi Ceph orfani GIA' presenti, non fermo nulla:"; echo "$out" | sed 's/^/      | /'
+         log_error "  Vanno chiusi a mano prima di proseguire (vedi CHANGELOG, blocco 22)."; exit 1 ;;
+      *) log_error "  ${n}: Ceph non si e' fermato del tutto (rc=${rc}); bootstrap-servers NON eseguito:"; echo "$out" | sed 's/^/      | /'
+         log_error "  Per riaccendere Ceph sui nodi: systemctl start ceph-<fsid>.target"; exit 1 ;;
+    esac
+  done
+}
+
 run_bootstrap() {
   log_step "bootstrap-servers (riconfigura Docker sui nodi)"
   ssh_dep "source ${VENV_PATH}/bin/activate; kolla-ansible bootstrap-servers -i ${INVENTORY} --configdir /etc/kolla" \
@@ -706,7 +743,8 @@ ensure_ceph_running() {
   # muoiono, ma 'ceph.target' resta 'active' -> 'systemctl start ceph.target' e'
   # un no-op e NON le rialza. Bisogna far ripartire le singole unit ceph-*@*.
   # reset-failed sblocca anche l'eventuale start-limit.
-  local kick="systemctl reset-failed 'ceph-*' 2>/dev/null; \
+  # FIX (blocco 22): il target e' stato fermato da stop_ceph_before_bootstrap: si riavvia prima il target.
+  local kick="${CEPH_FSID_NODO}; systemctl reset-failed 'ceph-*' 2>/dev/null; [ -n \"\$F\" ] && systemctl start ceph-\$F.target; \
 systemctl list-units 'ceph-*@*' --all --no-legend | grep -oE 'ceph-[^ ]+@[^ ]+[.]service' | xargs -r -n1 systemctl start 2>/dev/null; true"
   local n
   for n in "${ALL_NODES[@]}"; do
@@ -732,6 +770,15 @@ systemctl list-units 'ceph-*@*' --all --no-legend | grep -oE 'ceph-[^ ]+@[^ ]+[.
                   log_error "  systemctl list-units 'ceph-*@*' --all | grep -oE 'ceph-[^ ]+@[^ ]+[.]service' | xargs -r -n1 systemctl start"
                   exit 1 ;;
   esac
+  # FIX (blocco 22): nessun processo Ceph orfano dopo bootstrap-servers (un mon orfano blocca il mon nuovo).
+  local o bad=0
+  for n in "${ALL_NODES[@]}"; do
+    o="$(ssh_node "$(mgmt_ip "$n")" "${CEPH_ORFANI}" 2>/dev/null)"
+    [ -z "$o" ] && continue
+    bad=1; log_error "  ${n}: processi Ceph orfani dopo bootstrap-servers:"; echo "$o" | sed 's/^/      | /'
+  done
+  [ "$bad" = 0 ] && log_ok "nessun processo Ceph orfano sui nodi" \
+    || { log_error "Chiudere gli orfani e riavviare ceph-<fsid>.target sul nodo prima di proseguire (CHANGELOG, blocco 22)"; exit 1; }
 }
 
 # ------------------------- 7. Pull immagini ---------------------------------
@@ -983,6 +1030,7 @@ main() {
   fi
   generate_passwords
   run_prechecks
+  stop_ceph_before_bootstrap
   run_bootstrap
   ensure_ceph_running
   run_pull

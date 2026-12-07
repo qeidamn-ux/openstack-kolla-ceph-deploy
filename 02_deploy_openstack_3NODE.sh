@@ -655,6 +655,9 @@ if grep -qE '^keystone_admin_password:\s*\S' /etc/kolla/passwords.yml 2>/dev/nul
 else
   kolla-genpwd
 fi
+# passwords.yml contiene tutte le password del cloud: solo root (kolla-genpwd lo lascia 0644;
+# trovato nell'analisi della produzione del 2 dicembre)
+chown root:root /etc/kolla/passwords.yml; chmod 600 /etc/kolla/passwords.yml
 admin_pass=$(awk '/^keystone_admin_password:/{print $2}' /etc/kolla/passwords.yml)
 echo "$admin_pass" > /root/admin-openrc-password.txt
 chmod 600 /root/admin-openrc-password.txt

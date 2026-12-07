@@ -533,3 +533,18 @@ Galera che non riparte dopo lo spegnimento dei tre nodi. Preparano l'aggiunta di
   (`--verifica` e correzione), `topo_ensure_ovs_hostname` su un file di prova (sostituisce un valore diverso,
   idempotente). Da provare sul lab: `02 --config-only` seguito da `kolla-ansible reconfigure --tags openvswitch`,
   poi `openstack network agent list` deve mostrare i nomi corti.
+
+## v1.7 — aggiornamento 2026-12-04 (punti aperti dall'analisi della produzione)
+
+### Corretto
+- `02`: `/etc/kolla/passwords.yml` passa a `root:root 0600` dopo `kolla-genpwd` (prima restava 0644, leggibile
+  da ogni utente del deploy node).
+- `01b`: oltre ad abilitare i target al boot, scrive su ogni nodo il drop-in
+  `/etc/systemd/system/ceph-<fsid>@.service.d/10-docker.conf` (`PartOf=docker.service`, `Restart=always`,
+  nessun limite di riavvii). In produzione il 2 dicembre i daemon Ceph di node02 non sono ripartiti dopo un
+  riavvio di Docker; con il drop-in si fermano e ripartono insieme a Docker.
+
+### Non provato
+- Il drop-in e' verificato offline (contenuto e percorso con ssh simulato). Sui nodi gia' installati si applica
+  rilanciando solo quella parte del `01b` o scrivendo il file a mano, poi `systemctl daemon-reload`; da provare
+  in lab con `systemctl restart docker` e `ceph -s` dopo un minuto.

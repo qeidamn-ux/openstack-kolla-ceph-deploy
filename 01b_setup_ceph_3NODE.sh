@@ -821,6 +821,25 @@ enable_ceph_at_boot() {
       && log_info "  $n: target Ceph abilitati al boot" \
       || log_warn "  $n: enable non riuscito (verifica a mano)"
   done
+  # Enable al boot non basta per un riavvio di Docker a sistema acceso (bootstrap-servers del 02, aggiornamenti
+  # del pacchetto docker): i container Ceph muoiono e, superato il limite di riavvii di systemd, le unita'
+  # restano ferme. In produzione il 2 dicembre i daemon Ceph di node02 non sono ripartiti dopo un riavvio di
+  # Docker. Drop-in sul template delle unita' cephadm: si fermano e ripartono insieme a Docker, senza limite.
+  for n in "${ALL_NODES[@]}"; do
+    node_exec "${MGMT_IPS[$n]}" "mkdir -p /etc/systemd/system/ceph-${fsid}@.service.d && cat > /etc/systemd/system/ceph-${fsid}@.service.d/10-docker.conf <<'DROPIN'
+[Unit]
+After=docker.service
+PartOf=docker.service
+StartLimitIntervalSec=0
+
+[Service]
+Restart=always
+RestartSec=10
+DROPIN
+systemctl daemon-reload" \
+      && log_info "  $n: drop-in ceph-${fsid}@.service.d/10-docker.conf (ripartenza con Docker)" \
+      || log_warn "  $n: drop-in Ceph non scritto (verifica a mano)"
+  done
 }
 
 # -----------------------------------------------------------------------------

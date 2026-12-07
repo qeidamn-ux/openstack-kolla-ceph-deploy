@@ -21,6 +21,9 @@
 #       quorum); --forza salta solo questo controllo.
 #   Se dopo l'arresto del target restano processi Ceph, NON riavvia Docker.
 #
+#   Alla fine aspetta (T_SALUTE, default 900 s) che la salute di Ceph torni come
+#   prima: nessun avviso nuovo (es. PG degradati dell'OSD appena ripartito).
+#
 #   Uscita: 0 riuscito, 1 errore durante la procedura, 2 precondizione non
 #   soddisfatta (nessuna modifica fatta).
 # =============================================================================
@@ -30,11 +33,11 @@ for a in "$@"; do
   case "$a" in
     --verifica) VERIFICA=1 ;;
     --forza)    FORZA=1 ;;
-    -h|--help)  sed -n '2,26p' "$0"; exit 0 ;;
+    -h|--help)  sed -n '2,/^# =====/p' "$0"; exit 0 ;;
     *) echo "opzione sconosciuta: $a" >&2; exit 2 ;;
   esac
 done
-T_STOP=${T_STOP:-300}; T_DOCKER=${T_DOCKER:-300}; T_AVVIO=${T_AVVIO:-600}
+T_STOP=${T_STOP:-300}; T_DOCKER=${T_DOCKER:-300}; T_AVVIO=${T_AVVIO:-600}; T_SALUTE=${T_SALUTE:-900}
 
 msg() { echo "[$(date +%H:%M:%S)] $*"; }
 FSID=$(ls "${CEPH_DIR:-/var/lib/ceph}" 2>/dev/null | grep -E '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' | head -n1)
@@ -68,6 +71,25 @@ quorum_completo() {
   n=${BASH_REMATCH[1]}
   grep -Eq "quorum ([^ ]+,){$((n - 1))}[^ ,]+" <<<"$s"
 }
+# "ceph ..." eseguito nel container del mon locale con la chiave del mon (nessuna chiave admin sul nodo);
+# senza mon locale, ceph dell'host se c'e' la chiave admin.
+ceph_locale() {
+  local c id
+  c=$(docker ps --filter "name=ceph-$FSID-mon" --format '{{.Names}}' 2>/dev/null | head -n1)
+  if [ -n "$c" ]; then
+    id=${c#ceph-$FSID-mon-}; id=${id#ceph-$FSID-mon.}
+    timeout 30 docker exec "$c" ceph -n mon. -k "/var/lib/ceph/mon/ceph-$id/keyring" "$@" 2>/dev/null
+  elif command -v ceph >/dev/null && [ -r /etc/ceph/ceph.client.admin.keyring ]; then
+    timeout 30 ceph "$@" 2>/dev/null
+  else return 1; fi
+}
+# Nomi dei controlli di salute attivi (uno per riga, ordinati); "ILLEGGIBILE" se ceph non risponde.
+# FIX (blocco 23): lo script dichiarava OK appena tornato il quorum, con l'OSD appena ripartito e il cluster
+# ancora in HEALTH_WARN (lab, 7/12). Ora alla fine aspetta che non ci siano avvisi nuovi rispetto a prima.
+controlli_salute() {
+  local j; j=$(ceph_locale health -f json) || { echo ILLEGGIBILE; return; }
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print("\n".join(sorted(d.get("checks",{}))))' "$j" 2>/dev/null || echo ILLEGGIBILE
+}
 contenitori() { docker ps -q --filter "name=ceph-$FSID" 2>/dev/null | wc -l; }
 processi()    { pgrep -fc '[d]ocker-init -- /usr/bin/ceph-' 2>/dev/null || true; }
 
@@ -76,7 +98,8 @@ if [ -z "$FSID" ]; then
   [ "$VERIFICA" = 1 ] && exit 0
   msg "riavvio Docker"; timeout "$T_DOCKER" systemctl restart docker; exit $?
 fi
-msg "$(hostname): fsid $FSID, container Ceph $(contenitori), processi docker-init Ceph $(processi)"
+PRIMA=$(contenitori)
+msg "$(hostname): fsid $FSID, container Ceph $PRIMA, processi docker-init Ceph $(processi)"
 
 # 1. Precondizioni (nessuna modifica)
 o=$(orfani)
@@ -87,6 +110,8 @@ if quorum_completo; then msg "tutti i mon nel quorum"
 elif [ "$FORZA" = 1 ]; then msg "ATTENZIONE: quorum non completo o non leggibile, proseguo per --forza"
 else msg "STOP: non tutti i mon sono nel quorum (o ceph non risponde): non tocco nulla (--forza per ignorare)"; exit 2
 fi
+SALUTE_PRIMA=$(controlli_salute)
+msg "avvisi di salute prima: $(echo ${SALUTE_PRIMA:-nessuno})"
 [ "$VERIFICA" = 1 ] && { msg "verifica superata, nessuna modifica"; exit 0; }
 
 # 2. Arresto di Ceph con Docker acceso
@@ -116,17 +141,34 @@ fi
 msg "avvio ceph-$FSID.target"
 systemctl reset-failed "ceph-$FSID@*" 2>/dev/null
 systemctl start "ceph-$FSID.target"
-attese=$(systemctl list-unit-files "ceph-$FSID@*" --state=enabled --no-legend 2>/dev/null | wc -l)
+# FIX (blocco 23): il numero atteso di container e' quello di prima dell'arresto (list-unit-files non elenca le
+# istanze delle unita' cephadm: stampava "3/0").
 ok=0
 for _ in $(seq 1 $((T_AVVIO / 10))); do
-  if [ "$(contenitori)" -ge "$attese" ] && [ -z "$(orfani)" ] && quorum_completo; then ok=1; break; fi
+  if [ "$(contenitori)" -ge "$PRIMA" ] && [ -z "$(orfani)" ] && quorum_completo; then ok=1; break; fi
   sleep 10
 done
 docker ps --filter "name=ceph-$FSID" --format '  {{.Names}} {{.Status}}'
 o=$(orfani); [ -n "$o" ] && echo "$o"
-if [ "$ok" = 1 ]; then
-  msg "OK: $(contenitori)/$attese container Ceph attivi, nessun orfano, tutti i mon nel quorum"; exit 0
+if [ "$ok" != 1 ]; then
+  msg "ERRORE: dopo ${T_AVVIO} s container $(contenitori)/$PRIMA, quorum $(quorum_completo && echo completo || echo INCOMPLETO)"
+  systemctl --failed --no-legend "ceph-$FSID@*"
+  exit 1
 fi
-msg "ERRORE: dopo ${T_AVVIO} s container $(contenitori)/$attese, quorum $(quorum_completo && echo completo || echo INCOMPLETO)"
-systemctl --failed --no-legend "ceph-$FSID@*"
-exit 1
+msg "$(contenitori)/$PRIMA container Ceph attivi, nessun orfano, tutti i mon nel quorum; attendo la salute del cluster"
+nuovi=""
+for _ in $(seq 1 $((T_SALUTE / 15))); do
+  ora=$(controlli_salute)
+  nuovi=$(comm -13 <(printf '%s\n' "$SALUTE_PRIMA" | sed '/^$/d') <(printf '%s\n' "$ora" | sed '/^$/d'))
+  grep -qx ILLEGGIBILE <<<"$ora" && nuovi=ILLEGGIBILE
+  [ -z "$nuovi" ] && break
+  sleep 15
+done
+if [ -n "$nuovi" ]; then
+  ceph_locale health detail | head -n 30
+  msg "ERRORE: Ceph e' acceso ma dopo ${T_SALUTE} s restano avvisi che prima non c'erano: $(echo $nuovi)"
+  msg "Non riavviare Docker su un altro nodo finche' 'ceph -s' non torna come prima."
+  exit 1
+fi
+msg "OK: $(contenitori)/$PRIMA container Ceph attivi, nessun orfano, quorum completo, salute come prima ($(echo ${ora:-HEALTH_OK}))"
+exit 0

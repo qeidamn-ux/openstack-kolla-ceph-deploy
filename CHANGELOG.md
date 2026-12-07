@@ -599,3 +599,18 @@ Galera che non riparte dopo lo spegnimento dei tre nodi. Preparano l'aggiunta di
   gia' presenti, quorum incompleto; script remoti del `02` generati e controllati con `bash -n`).
   Da provare in lab su tutti e 3 i nodi, uno alla volta, prima della produzione: `riavvia-docker-ceph --verifica`,
   poi `riavvia-docker-ceph`, poi collaudo CEPH-12.
+
+## v1.7 — aggiornamento 2026-12-07 (blocco 23: riavvia-docker-ceph aspetta la salute del cluster)
+
+### Corretto
+- `riavvia_docker_ceph.sh`: il numero atteso di container e' quello di prima dell'arresto (prima stampava
+  "3/0": `systemctl list-unit-files` non elenca le istanze delle unita' cephadm).
+- `riavvia_docker_ceph.sh`: dichiarava OK appena tornato il quorum, con l'OSD appena ripartito e il cluster ancora
+  in HEALTH_WARN (lab, 7/12 su node03). Ora legge i controlli di salute prima dell'arresto e alla fine aspetta
+  (`T_SALUTE`, default 900 s) che non ci siano avvisi nuovi; se restano, stampa `health detail` ed esce con 1.
+  Gli avvisi gia' presenti prima (es. sfasamento orologi in lab) non bloccano. `ceph` viene eseguito nel
+  container del mon locale con la chiave del mon, quindi non servono ceph-common ne' la chiave admin sul nodo.
+
+### Non provato
+- Simulato offline (salute subito come prima, PG degradati che rientrano, PG degradati che restano oltre il
+  limite). Da provare in lab su node01 e node02 come fatto su node03.

@@ -23,6 +23,8 @@
 #
 #   Alla fine aspetta (T_SALUTE, default 900 s) che la salute di Ceph torni come
 #   prima: nessun avviso nuovo (es. PG degradati dell'OSD appena ripartito).
+#   Poi aspetta (T_KOLLA, default 600 s) che gli altri container del nodo (Kolla)
+#   in esecuzione prima siano di nuovo su e sani.
 #
 #   Uscita: 0 riuscito, 1 errore durante la procedura, 2 precondizione non
 #   soddisfatta (nessuna modifica fatta).
@@ -37,7 +39,7 @@ for a in "$@"; do
     *) echo "opzione sconosciuta: $a" >&2; exit 2 ;;
   esac
 done
-T_STOP=${T_STOP:-300}; T_DOCKER=${T_DOCKER:-300}; T_AVVIO=${T_AVVIO:-600}; T_SALUTE=${T_SALUTE:-900}
+T_STOP=${T_STOP:-300}; T_DOCKER=${T_DOCKER:-300}; T_AVVIO=${T_AVVIO:-600}; T_SALUTE=${T_SALUTE:-900}; T_KOLLA=${T_KOLLA:-600}
 
 msg() { echo "[$(date +%H:%M:%S)] $*"; }
 FSID=$(ls "${CEPH_DIR:-/var/lib/ceph}" 2>/dev/null | grep -E '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' | head -n1)
@@ -110,6 +112,11 @@ if quorum_completo; then msg "tutti i mon nel quorum"
 elif [ "$FORZA" = 1 ]; then msg "ATTENZIONE: quorum non completo o non leggibile, proseguo per --forza"
 else msg "STOP: non tutti i mon sono nel quorum (o ceph non risponde): non tocco nulla (--forza per ignorare)"; exit 2
 fi
+# FIX (blocco 24): anche i container non Ceph del nodo (Kolla) ripartono con Docker. Si annotano quelli in
+# esecuzione e quelli gia' non sani prima, per aspettarli alla fine.
+altri() { docker ps --format '{{.Names}}' 2>/dev/null | grep -v "^ceph-$FSID-" | sort; }
+non_sani() { { docker ps --filter health=unhealthy --format '{{.Names}}'; docker ps --filter health=starting --format '{{.Names}}'; } 2>/dev/null | grep -v "^ceph-$FSID-" | sort -u; }
+ALTRI_PRIMA=$(altri); NON_SANI_PRIMA=$(non_sani)
 SALUTE_PRIMA=$(controlli_salute)
 msg "avvisi di salute prima: $(echo ${SALUTE_PRIMA:-nessuno})"
 [ "$VERIFICA" = 1 ] && { msg "verifica superata, nessuna modifica"; exit 0; }
@@ -170,5 +177,22 @@ if [ -n "$nuovi" ]; then
   msg "Non riavviare Docker su un altro nodo finche' 'ceph -s' non torna come prima."
   exit 1
 fi
-msg "OK: $(contenitori)/$PRIMA container Ceph attivi, nessun orfano, quorum completo, salute come prima ($(echo ${ora:-HEALTH_OK}))"
+msg "Ceph: $(contenitori)/$PRIMA container attivi, nessun orfano, quorum completo, salute come prima ($(echo ${ora:-HEALTH_OK}))"
+# FIX (blocco 24): in lab dopo il riavvio su node01 octavia_health_manager e' rimasto "unhealthy" per 2-3 minuti.
+# Si aspetta (T_KOLLA, default 600 s) che gli altri container in esecuzione prima siano di nuovo su e sani
+# (quelli gia' non sani prima non contano).
+manca=""; male=""
+for _ in $(seq 1 $((T_KOLLA / 10))); do
+  manca=$(comm -23 <(printf '%s\n' "$ALTRI_PRIMA" | sed '/^$/d') <(altri))
+  male=$(comm -13 <(printf '%s\n' "$NON_SANI_PRIMA" | sed '/^$/d') <(non_sani))
+  [ -z "$manca$male" ] && break
+  sleep 10
+done
+if [ -n "$manca$male" ]; then
+  [ -n "$manca" ] && msg "ATTENZIONE: container non ripartiti: $(echo $manca)"
+  [ -n "$male" ] && msg "ATTENZIONE: container non sani: $(echo $male)"
+  msg "Ceph e' a posto, ma dopo ${T_KOLLA} s i container sopra non sono tornati come prima: controllarli prima di passare a un altro nodo"
+  exit 1
+fi
+msg "OK: Ceph a posto e $(printf '%s\n' "$ALTRI_PRIMA" | sed '/^$/d' | wc -l) altri container di nuovo su e sani"
 exit 0

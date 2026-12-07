@@ -614,3 +614,15 @@ Galera che non riparte dopo lo spegnimento dei tre nodi. Preparano l'aggiunta di
 ### Non provato
 - Simulato offline (salute subito come prima, PG degradati che rientrano, PG degradati che restano oltre il
   limite). Da provare in lab su node01 e node02 come fatto su node03.
+
+## v1.7 — aggiornamento 2026-12-07 (blocco 24: riavvia-docker-ceph aspetta anche i container Kolla)
+
+### Corretto
+- `riavvia_docker_ceph.sh`: dopo la salute di Ceph aspetta (`T_KOLLA`, default 600 s) che gli altri container del
+  nodo in esecuzione prima del riavvio siano di nuovo su e sani (non `unhealthy` ne' `starting`); quelli gia' non
+  sani prima non contano. In lab, dopo il riavvio su node01, `octavia_health_manager` e' rimasto `unhealthy` per
+  2-3 minuti e il preflight del collaudo ha bloccato CEPH-12. Se dopo il limite qualcuno manca o non e' sano,
+  li elenca ed esce con 1.
+
+### Non provato
+- Simulato offline (container subito sani, unhealthy che rientra, unhealthy che resta). Da provare in lab.

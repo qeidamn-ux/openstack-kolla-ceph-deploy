@@ -626,3 +626,16 @@ Galera che non riparte dopo lo spegnimento dei tre nodi. Preparano l'aggiunta di
 
 ### Non provato
 - Simulato offline (container subito sani, unhealthy che rientra, unhealthy che resta). Da provare in lab.
+
+## v1.7 — aggiornamento 2026-12-09 (blocco 27: righe del 00 coerenti con il conteggio dei problemi)
+
+### Corretto
+- `00 --verify-only`: un bond con meno di 2 slave veniva stampato come `[WARN]` ma contato come problema. In
+  produzione il 9/12 il riepilogo diceva "BOOTSTRAP INCOMPLETO — 1 problema" e nessuna riga `[FAIL]` lo
+  spiegava (il bond0 di node03 ha un solo slave, come rilevato da NET-01). Ora la riga e' `[FAIL]` e indica bond
+  e numero di slave.
+- `00`: CirrOS non raggiungibile via proxy era stampato come `[FAIL]` pur non contando come problema; ora e'
+  `[WARN]` (serve solo allo smoke test del 03b).
+
+### Non provato
+- Solo controllo di sintassi e gate offline; da verificare con `00 --verify-only` in produzione.

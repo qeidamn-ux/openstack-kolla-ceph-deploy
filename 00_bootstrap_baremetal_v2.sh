@@ -781,7 +781,9 @@ for b in $BONDS; do
   slaves=$(grep -c "Slave Interface" "$f")
   partner=$(awk -F': ' '/Partner Mac Address/{print $2; exit}' "$f")
   echo "  $b: MII=${mii} slaves=${slaves} partner=${partner}"
-  [ "$slaves" -ge 2 ] || { echo "    [WARN] meno di 2 slave attivi"; rc=1; }
+  # FIX (blocco 27): era [WARN] ma conta come problema (rc=1): in produzione il 9/12 il riepilogo diceva
+  # "1 problema" senza nessuna riga [FAIL] che lo spiegasse.
+  [ "$slaves" -ge 2 ] || { echo "    [FAIL] $b ha $slaves slave (attesi 2): una porta non e' nel bond (link giu' al boot, cavo, netplan)"; rc=1; }
   if [ "${LAB_MODE:-0}" = 1 ]; then
     echo "    [OK] bond attivo (LAB_MODE: active-backup, LACP non atteso)"
   else
@@ -945,7 +947,8 @@ if [ -n "$px" ]; then
     *",${VIPX},"*) : ;;
     *) echo "  [FAIL] no_proxy non contiene il VIP ${VIPX}: lancia configura_proxy.sh"; fail=1 ;;
   esac
-  pcheck() {  # url descrizione modo(any|ok): any = basta il tunnel (https), ok = servono 2xx/3xx (http)
+  pcheck() {  # url descrizione modo(any|ok) [livello]: any = basta il tunnel (https), ok = servono 2xx/3xx (http)
+    # livello (FAIL di default) = etichetta della riga se non raggiungibile; WARN per gli endpoint non bloccanti
     ## DAVE - fino a 3 tentativi: un collegamento che perde pacchetti (cavo/ottica difettosi) fa saltare
     ## singole richieste; un blocco vero del proxy fallisce tutte le volte.
     local code att good=0
@@ -958,7 +961,7 @@ if [ -n "$px" ]; then
       if [ "$att" -gt 1 ]; then echo "  [WARN] $1: riuscito solo al tentativo $att di 3 — collegamento instabile (perdita di pacchetti?)"; fi
       return 0
     else
-      echo "  [FAIL] $1 non raggiungibile via proxy dopo 3 tentativi (HTTP ${code:-000})  ($2)"; return 1
+      echo "  [${4:-FAIL}] $1 non raggiungibile via proxy dopo 3 tentativi (HTTP ${code:-000})  ($2)"; return 1
     fi
     ## DAVE
   }
@@ -970,8 +973,8 @@ if [ -n "$px" ]; then
   pcheck "https://files.pythonhosted.org/"              "wheel pip (01)"                        any || fail=1
   ## DAVE
   # CirrOS serve solo al 03b (smoke test): se manca il 03b salta lo smoke, il deploy non si ferma.
-  pcheck "https://download.cirros-cloud.net/" "cirros non raggiungibile: serve solo al 03b" any \
-    || echo "  [WARN] cirros non raggiungibile: serve solo al 03b (smoke test saltato)"
+  # FIX (blocco 27): la riga era [FAIL] anche se non conta come problema; ora [WARN].
+  pcheck "https://download.cirros-cloud.net/" "CirrOS, serve solo al 03b: smoke test saltato" any WARN || true
   ## DAVE
 else
 # DNS: se non risolve, tutto il resto e' rumore
